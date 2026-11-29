@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Business, GeneratedSite, SalesStatus } from "../types";
 import { toCanonicalStage, canonicalToSalesStatus } from "../lib/prospectCrm";
-import { authedFetch } from "../lib/firebase";
+import { dispatchDemoWebsite } from "../lib/demoOutreach";
 import { generateWhatsappLink, normalizePhoneNumber } from "../lib/formatters";
 import { 
   Globe, ExternalLink, Edit3, MessageSquare, FileText, 
@@ -269,38 +269,18 @@ export default function MyWebsites({
     setSendFeedback(null);
 
     try {
-      const res = await authedFetch("/api/send-demo-website", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          siteId: sendDemoSite.id,
-          businessId: sendDemoSite.businessId,
-          businessName: sendDemoSite.businessName,
-          previewUrl,
-          channel,
-          recipientEmail: cleanEmail,
-          recipientPhone: cleanPhone,
-          address: sendDemoSite.address,
-          subject,
-          message
-        })
+      const data = await dispatchDemoWebsite("/api/send-demo-website", {
+        siteId: sendDemoSite.id,
+        businessId: sendDemoSite.businessId,
+        businessName: sendDemoSite.businessName,
+        previewUrl,
+        channel,
+        recipientEmail: cleanEmail,
+        recipientPhone: cleanPhone,
+        address: sendDemoSite.address,
+        subject,
+        message
       });
-
-      const rawText = await res.text().catch(() => "");
-      let data: any = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        data = {};
-      }
-      if (!res.ok) {
-        console.error("[MyWebsites] /api/send-demo-website failed:", {
-          status: res.status,
-          url: res.url,
-          bodyPreview: rawText.slice(0, 300)
-        });
-        throw new Error(data.error || `Could not dispatch demo website (HTTP ${res.status}).`);
-      }
 
       if (onUpdateSite) {
         onUpdateSite({

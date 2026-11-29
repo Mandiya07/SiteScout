@@ -21,13 +21,30 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 );
 
-// Register Workbox PWA Service Worker for installability and full offline caching
+// Register Workbox PWA Service Worker for installability, offline caching, and automatic deploy updates
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
   try {
-    registerSW({
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (refreshing) return;
+      const reloadKey = 'sitescout_sw_reloaded';
+      if (!sessionStorage.getItem(reloadKey)) {
+        refreshing = true;
+        sessionStorage.setItem(reloadKey, '1');
+        window.location.reload();
+      }
+    });
+
+    const updateSW = registerSW({
       immediate: true,
-      onRegisteredSW(swUrl) {
+      onNeedRefresh() {
+        updateSW(true).catch(() => {});
+      },
+      onRegisteredSW(swUrl, registration) {
         console.log('[PWA] Workbox Service Worker registered:', swUrl);
+        if (registration) {
+          registration.update().catch(() => {});
+        }
       },
       onOfflineReady() {
         console.log('[PWA] App shell and assets cached for offline use');

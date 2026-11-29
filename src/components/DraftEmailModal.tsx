@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { Business, GeneratedSite, ProspectStatus } from "../types";
 import { toCanonicalStage, canonicalToProspectStatus } from "../lib/prospectCrm";
 import { authedFetch } from "../lib/firebase";
+import { dispatchDemoWebsite } from "../lib/demoOutreach";
 import { 
   Mail, Sparkles, Copy, Check, ExternalLink, RefreshCw, Send, 
   AlertCircle, CheckCircle2, X, ChevronDown, Calendar, Phone, 
@@ -261,27 +262,18 @@ export default function DraftEmailModal({
     setSendFeedback(null);
 
     try {
-      const res = await authedFetch("/api/send-demo-website", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          siteId: site?.id,
-          businessId: business.id,
-          businessName: business.name,
-          previewUrl,
-          channel: "email",
-          recipientEmail: cleanEmail,
-          recipientPhone: business.phone,
-          address: business.address,
-          subject: activeSubject,
-          message: activeBody
-        })
+      const data = await dispatchDemoWebsite("/api/send-demo-website", {
+        siteId: site?.id,
+        businessId: business.id,
+        businessName: business.name,
+        previewUrl,
+        channel: "email",
+        recipientEmail: cleanEmail,
+        recipientPhone: business.phone,
+        address: business.address,
+        subject: activeSubject,
+        message: activeBody
       });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || "Could not dispatch demo email.");
-      }
 
       if (data.deliveryMode === "client_handoff" && data.protocolUrl && data.protocolUrl.startsWith("mailto:")) {
         const a = document.createElement("a");

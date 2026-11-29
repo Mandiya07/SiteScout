@@ -26,6 +26,7 @@ import { filterAndRankSearchResults, hasAuthenticBusinessEmail, normalizeSearchR
 import { getAuthenticDirectoryBusinesses } from "../lib/authenticDirectory";
 import { buildBusinessTruthProfile } from "../lib/businessTruth";
 import { generateWhatsappLink } from "../lib/formatters";
+import { buildLocalProtocolUrl, dispatchDemoWebsite } from "../lib/demoOutreach";
 import { Business, GeneratedSite, BusinessTruthProfile } from "../types";
 
 describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", () => {
@@ -759,6 +760,56 @@ describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", (
 
       const indexHandler = fs.readFileSync(path.resolve(process.cwd(), "api/index.ts"), "utf-8");
       assert.ok(indexHandler.includes('searchParams.get("__path")'), "api/index.ts must restore req.url from __path rewrite param");
+    });
+
+    it("prepares deterministic protocol handoffs and gracefully falls back when offline or on HTML 404/5xx", async () => {
+      const built = buildLocalProtocolUrl({
+        businessName: "Henwood & Company",
+        previewUrl: "https://sitescout.vercel.app/preview/tok_1",
+        channel: "email",
+        recipientEmail: "ejh@triplec.co.sz",
+        subject: "Preview",
+        message: "Hello"
+      });
+      assert.strictEqual(built.recipient, "ejh@triplec.co.sz");
+      assert.ok(built.protocolUrl.startsWith("mailto:ejh@triplec.co.sz?subject=Preview&body=Hello"));
+
+      const origFetch = globalThis.fetch;
+      try {
+        (globalThis as any).fetch = async () =>
+          new Response("<!DOCTYPE html><html><body>Cannot POST /api/index</body></html>", { status: 404 });
+        const resFallback = await dispatchDemoWebsite("/api/send-demo-website", {
+          businessName: "Henwood & Company",
+          previewUrl: "https://sitescout.vercel.app/preview/tok_1",
+          channel: "email",
+          recipientEmail: "ejh@triplec.co.sz",
+          subject: "Preview",
+          message: "Hello"
+        });
+        assert.strictEqual(resFallback.success, true);
+        assert.strictEqual(resFallback.deliveryMode, "client_handoff");
+        assert.ok(resFallback.protocolUrl?.startsWith("mailto:ejh@triplec.co.sz"));
+
+        (globalThis as any).fetch = async () =>
+          new Response(JSON.stringify({ error: "Please provide a valid recipient email address." }), {
+            status: 400,
+            headers: { "Content-Type": "application/json" }
+          });
+        await assert.rejects(
+          () =>
+            dispatchDemoWebsite("/api/send-demo-website", {
+              businessName: "Henwood & Company",
+              previewUrl: "https://sitescout.vercel.app/preview/tok_1",
+              channel: "email",
+              recipientEmail: "invalid",
+              subject: "Preview",
+              message: "Hello"
+            }),
+          /valid recipient email address/
+        );
+      } finally {
+        (globalThis as any).fetch = origFetch;
+      }
     });
   });
 

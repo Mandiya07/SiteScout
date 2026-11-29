@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { Business, GeneratedSite } from "../types";
 import WebsiteView from "./WebsiteView";
-import { authedFetch } from "../lib/firebase";
+import { dispatchDemoWebsite } from "../lib/demoOutreach";
 import { generateWhatsappLink, normalizePhoneNumber } from "../lib/formatters";
 import { 
   Copy, Check, Share2, Mail, MessageSquare, QrCode, 
@@ -191,27 +191,7 @@ export default function ShareablePreview({
         message: channel === "email" ? emailBodyText : channel === "whatsapp" ? whatsappText : smsText
       };
 
-      const res = await authedFetch("/api/send-demo-website", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-
-      const rawText = await res.text().catch(() => "");
-      let data: any = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        data = {};
-      }
-      if (!res.ok) {
-        console.error("[ShareablePreview] /api/send-demo-website failed:", {
-          status: res.status,
-          url: res.url,
-          bodyPreview: rawText.slice(0, 300)
-        });
-        throw new Error(data.error || `Could not dispatch demo website (HTTP ${res.status}).`);
-      }
+      const data = await dispatchDemoWebsite("/api/send-demo-website", payload);
 
       if (onUpdateSite) {
         onUpdateSite({

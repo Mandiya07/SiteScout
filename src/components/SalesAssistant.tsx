@@ -3,6 +3,7 @@ import { Business, GeneratedSite, SalesOutreach } from "../types";
 import { generateWhatsappLink, normalizePhoneNumber } from "../lib/formatters";
 import { extractCleanCity } from "../lib/websiteSchema";
 import { authedFetch } from "../lib/firebase";
+import { dispatchDemoWebsite } from "../lib/demoOutreach";
 import { 
   Copy, Check, MessageSquare, Mail, Phone, Send, Sparkles, Loader2, Info, ArrowLeft, RefreshCw,
   Smartphone, MessageCircle, Linkedin, ChevronRight, Share2, AlertCircle, ExternalLink
@@ -198,27 +199,18 @@ export default function SalesAssistant({ site, business, onBack, onUpdateSite, o
     setSendFeedback(null);
 
     try {
-      const res = await authedFetch("/api/send-demo-website", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          siteId: site.id,
-          businessId: site.businessId,
-          businessName: site.businessName,
-          previewUrl: getPreviewUrl(),
-          channel,
-          recipientEmail: cleanEmail,
-          recipientPhone: cleanPhone,
-          address: site.address,
-          subject,
-          message
-        })
+      const data = await dispatchDemoWebsite("/api/send-demo-website", {
+        siteId: site.id,
+        businessId: site.businessId,
+        businessName: site.businessName,
+        previewUrl: getPreviewUrl(),
+        channel,
+        recipientEmail: cleanEmail,
+        recipientPhone: cleanPhone,
+        address: site.address,
+        subject,
+        message
       });
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || "Could not send demo website.");
-      }
 
       if (onUpdateSite) {
         onUpdateSite({

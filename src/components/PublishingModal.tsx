@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { GeneratedSite } from "../types";
 import { MessageCircle, Mail, Smartphone, CheckCircle2, Link as LinkIcon, ShieldAlert, ShieldCheck, Wrench, AlertTriangle, Send, ExternalLink } from "lucide-react";
 import { runPrePublicationIntegrityScan, normalizeWebsiteSchema } from "../lib/websiteSchema";
-import { authedFetch } from "../lib/firebase";
+import { dispatchDemoWebsite } from "../lib/demoOutreach";
 import { normalizePhoneNumber, generateWhatsappLink } from "../lib/formatters";
 
 interface PublishingModalProps {
@@ -104,26 +104,7 @@ export default function PublishingModal({ site, onClose, onSavePublish }: Publis
             : `Hi ${currentSite.businessName}! I created a custom website preview for your business: ${previewUrl}`
       };
 
-      const res = await authedFetch("/api/send-demo-website", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      const rawText = await res.text().catch(() => "");
-      let data: any = {};
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        data = {};
-      }
-      if (!res.ok) {
-        console.error("[PublishingModal] /api/send-demo-website failed:", {
-          status: res.status,
-          url: res.url,
-          bodyPreview: rawText.slice(0, 300)
-        });
-        throw new Error(data.error || `Could not dispatch demo website (HTTP ${res.status}).`);
-      }
+      const data = await dispatchDemoWebsite("/api/send-demo-website", payload);
 
       const updated = {
         ...currentSite,

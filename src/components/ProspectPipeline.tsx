@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react";
 import { Business, ProspectStatus, GeneratedSite, CanonicalSalesStage, QualificationStatus } from "../types";
 import { generateWhatsappLink, normalizePhoneNumber } from "../lib/formatters";
-import { authedFetch } from "../lib/firebase";
+import { dispatchDemoWebsite } from "../lib/demoOutreach";
 import { 
   Building2, Phone, MapPin, Globe, ArrowRight, MessageSquare, 
   Calendar, CheckCircle2, Clock, Flame, Filter, Plus, FileText, 
@@ -215,26 +215,18 @@ export default function ProspectPipeline({
 
     setSendingDemoBizId(biz.id);
     try {
-      const res = await authedFetch("/api/send-demo-website", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          siteId: site.id,
-          businessId: biz.id,
-          businessName: biz.name,
-          previewUrl,
-          channel: "email",
-          recipientEmail: cleanEmail,
-          recipientPhone: biz.phone,
-          address: biz.address,
-          subject,
-          message
-        })
+      const data = await dispatchDemoWebsite("/api/send-demo-website", {
+        siteId: site.id,
+        businessId: biz.id,
+        businessName: biz.name,
+        previewUrl,
+        channel: "email",
+        recipientEmail: cleanEmail,
+        recipientPhone: biz.phone,
+        address: biz.address,
+        subject,
+        message
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || "Could not send demo email.");
-      }
 
       if (data.deliveryMode === "client_handoff" && data.protocolUrl && data.protocolUrl.startsWith("mailto:")) {
         const a = document.createElement("a");

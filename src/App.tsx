@@ -832,6 +832,119 @@ export default function App() {
     }
   };
 
+  // Vigorous on-demand deep contact lookup (official registries, website/contact scraping, web search grounding)
+  const handleDeepEnrichContacts = async (
+    targets: Business[],
+    context?: { city?: string; country?: string; category?: string }
+  ): Promise<{
+    businesses: Business[];
+    emailsDiscovered: number;
+    phonesDiscovered: number;
+    websitesDiscovered: number;
+  }> => {
+    if (!targets || targets.length === 0) {
+      return { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+    }
+
+    const response = await authedFetch("/api/enrich-contacts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        businesses: targets.slice(0, 25),
+        city: context?.city || "",
+        country: context?.country || "",
+        category: context?.category || ""
+      })
+    });
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData?.error || "Failed to perform deep contact lookup.");
+    }
+
+    const data = await response.json();
+    const enrichedList: Business[] = Array.isArray(data.businesses) ? data.businesses : [];
+
+    if (enrichedList.length > 0) {
+      const enrichedById = new Map<string, Business>();
+      const enrichedByName = new Map<string, Business>();
+      enrichedList.forEach(b => {
+        if (b.id) enrichedById.set(b.id, b);
+        if (b.name) enrichedByName.set(b.name.trim().toLowerCase(), b);
+      });
+
+      const mergeUpdated = (existing: Business): Business => {
+        const match =
+          enrichedById.get(existing.id) ||
+          enrichedByName.get((existing.name || "").trim().toLowerCase());
+        if (!match) return existing;
+
+        const nextEmail = match.email && String(match.email).includes("@") ? match.email : existing.email;
+        const nextPhone = match.phone && match.phone !== "Unlisted" ? match.phone : existing.phone;
+        const nextWeb = match.websiteUrl || existing.websiteUrl;
+        const hasEmail = Boolean(nextEmail && String(nextEmail).includes("@"));
+        const hasPhone = Boolean(nextPhone && nextPhone !== "Unlisted");
+
+        const hasWeb = Boolean(
+          match.presence?.hasWebsite ??
+          existing.presence?.hasWebsite ??
+          nextWeb
+        );
+
+        const basePresence: Business["presence"] = {
+          hasWebsite: hasWeb,
+          hasEmail,
+          facebookStatus: existing.presence?.facebookStatus || match.presence?.facebookStatus || "none",
+          instagramStatus: existing.presence?.instagramStatus || match.presence?.instagramStatus || "none",
+          googleProfileQuality: existing.presence?.googleProfileQuality || match.presence?.googleProfileQuality || "fair",
+          reviewCountStatus: existing.presence?.reviewCountStatus || match.presence?.reviewCountStatus || "few",
+          photosStatus: existing.presence?.photosStatus || match.presence?.photosStatus || (hasWeb ? "sufficient" : "missing"),
+          descriptionQuality: existing.presence?.descriptionQuality || match.presence?.descriptionQuality || "fair",
+          openingHoursStatus: existing.presence?.openingHoursStatus || match.presence?.openingHoursStatus || "missing",
+          contactCompleteness: hasEmail && hasPhone ? "complete" : (hasEmail || hasPhone ? "partial" : "missing")
+        };
+
+        return {
+          ...existing,
+          email: nextEmail,
+          phone: nextPhone,
+          websiteUrl: nextWeb,
+          sourceUrl: match.sourceUrl || existing.sourceUrl,
+          presence: {
+            ...basePresence,
+            ...(existing.presence || {}),
+            ...(match.presence || {}),
+            hasWebsite: hasWeb,
+            hasEmail,
+            websiteUrl: nextWeb || existing.presence?.websiteUrl,
+            contactCompleteness: hasEmail && hasPhone ? "complete" : (hasEmail || hasPhone ? "partial" : "missing")
+          },
+          verificationState:
+            (hasEmail || hasPhone) && (match.sourceUrl || existing.sourceUrl || nextWeb)
+              ? (existing.verificationState === "VERIFIED" ? "VERIFIED" : "CONTACT_READY")
+              : existing.verificationState,
+          truthProfile: match.truthProfile || existing.truthProfile
+        };
+      };
+
+      setBusinesses(prev => sortBusinessesEmailFirst(prev.map(mergeUpdated)));
+      if (selectedBusiness) {
+        setSelectedBusiness(prev => (prev ? mergeUpdated(prev) : prev));
+      }
+
+      ingestAndPersistBusinesses(enrichedList, session?.uid).catch(err => {
+        console.warn("[DeepContactLookup] Background persistence notice:", err);
+      });
+    }
+
+    return {
+      businesses: enrichedList,
+      emailsDiscovered: Number(data.emailsDiscovered || 0),
+      phonesDiscovered: Number(data.phonesDiscovered || 0),
+      websitesDiscovered: Number(data.websitesDiscovered || 0)
+    };
+  };
+
   // Sync dark theme with HTML tags
   useEffect(() => {
     if (darkMode) {
@@ -2211,6 +2324,7 @@ export default function App() {
               onUpdateProspect={handleUpdateProspect}
               onImportLeads={handleImportLeads}
               onOutreachSent={handleRecordOutreachDispatch}
+              onDeepLookupContacts={handleDeepEnrichContacts}
               onOpenReviewQueue={() => setActiveTab("review_queue")}
               onViewAudit={(biz) => {
                 setSelectedBusiness(biz);
@@ -2301,6 +2415,7 @@ export default function App() {
               onSearch={(filters) => triggerSearch(filters, false)} 
               onAnalyze={handleAnalyze}
               userSites={userSites}
+              onDeepLookupContacts={handleDeepEnrichContacts}
               onOpenPreview={(site, biz) => {
                 if (biz) setSelectedBusiness(biz);
                 setGeneratedSite(site);

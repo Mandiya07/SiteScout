@@ -22,11 +22,20 @@ import { resolveHeroImageUrl, getCategoryHeroImage, getCategorySectionImages, is
 import { generateClientMockSite } from "../lib/clientFallback";
 import { generateStaticHtml, escapeHtml, sanitizeUrl } from "../lib/htmlGenerator";
 import { filterWebsites } from "../components/MyWebsites";
-import { filterAndRankSearchResults, hasAuthenticBusinessEmail, normalizeSearchResult } from "../lib/searchNormalization";
-import { getAuthenticDirectoryBusinesses } from "../lib/authenticDirectory";
+import { filterAndRankSearchResults, hasAuthenticBusinessEmail, normalizeSearchResult, validateSearchRelevance } from "../lib/searchNormalization";
+import { getAuthenticDirectoryBusinesses, sanitizeAuthenticEmail, validateAndFormatPhone, extractAllFormattedPhones } from "../lib/authenticDirectory";
 import { buildBusinessTruthProfile } from "../lib/businessTruth";
 import { generateWhatsappLink } from "../lib/formatters";
 import { buildLocalProtocolUrl, dispatchDemoWebsite } from "../lib/demoOutreach";
+import { sortPipelineProspects } from "../lib/prospectQualification";
+import {
+  shouldQueryCicEswatiniDirectory,
+  formatCicRecordAsRawBusiness,
+  decodeCloudflareEmail,
+  extractContactsFromHtml,
+  discoverContactLinksFromHtml,
+  getCategoryDirectoryHints
+} from "../../server/services/contactLookupService";
 import { Business, GeneratedSite, BusinessTruthProfile } from "../types";
 
 describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", () => {
@@ -810,6 +819,285 @@ describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", (
       } finally {
         (globalThis as any).fetch = origFetch;
       }
+    });
+  });
+
+  describe("M. Prospect Pipeline Sorting (Opportunity Score Desc & Last Contacted Asc)", () => {
+    it("sorts leads by Opportunity Score descending and Last Contacted ascending, and renders dropdown options in ProspectPipeline", () => {
+      const leads: Business[] = [
+        {
+          id: "lead_recent",
+          name: "Recent Lead",
+          category: "Plumbing",
+          address: "Mbabane",
+          phone: "+268 7600 0001",
+          rating: 4.5,
+          opportunityScore: 62,
+          lastContactedAt: "2026-11-25T10:00:00.000Z",
+          createdAt: "2026-11-01T00:00:00.000Z"
+        } as Business,
+        {
+          id: "lead_never",
+          name: "Uncontacted High Opp Lead",
+          category: "Plumbing",
+          address: "Manzini",
+          phone: "+268 7600 0002",
+          rating: 4.9,
+          opportunityScore: 94,
+          createdAt: "2026-11-02T00:00:00.000Z"
+        } as Business,
+        {
+          id: "lead_oldest",
+          name: "Oldest Contacted Lead",
+          category: "Plumbing",
+          address: "Matsapha",
+          phone: "+268 7600 0003",
+          rating: 4.2,
+          opportunityScore: 78,
+          lastContactedAt: "2026-11-05T08:30:00.000Z",
+          createdAt: "2026-11-03T00:00:00.000Z"
+        } as Business
+      ];
+
+      const byOpportunity = sortPipelineProspects(leads, "opportunity");
+      assert.deepStrictEqual(
+        byOpportunity.map(l => l.id),
+        ["lead_never", "lead_oldest", "lead_recent"],
+        "Opportunity Score sort must order leads descending (94 -> 78 -> 62)"
+      );
+
+      const byLastContacted = sortPipelineProspects(leads, "lastContacted");
+      assert.deepStrictEqual(
+        byLastContacted.map(l => l.id),
+        ["lead_oldest", "lead_recent", "lead_never"],
+        "Last Contacted sort must order contacted leads ascending (Nov 5 -> Nov 25) with uncontacted last"
+      );
+
+      const pipelineSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/ProspectPipeline.tsx"), "utf-8");
+      assert.ok(pipelineSrc.includes('aria-label="Sort prospects"'), "ProspectPipeline must expose accessible sort dropdown");
+      assert.ok(pipelineSrc.includes('value="opportunity"'), "Sort dropdown must include Opportunity Score option");
+      assert.ok(pipelineSrc.includes('value="lastContacted"'), "Sort dropdown must include Last Contacted option");
+    });
+  });
+
+  describe("N. Deep Contact Lookup, CIC Eswatini Registry & Multi-Channel Contact Extraction", () => {
+    it("parses CIC-style multi-number Eswatini phones and sanitizes directory emails without truncation", () => {
+      const multiPhone = validateAndFormatPhone("76249547 / 79249547", "Mbabane, Eswatini");
+      assert.strictEqual(multiPhone.isValid, true);
+      assert.strictEqual(multiPhone.formattedPhone, "+268 7624 9547");
+
+      const altLandline = validateAndFormatPhone("21584148", "Manzini, Eswatini");
+      assert.strictEqual(altLandline.isValid, true);
+      assert.strictEqual(altLandline.formattedPhone, "+268 2158 4148");
+
+      const allNumbers = extractAllFormattedPhones("76249547 / 79249547", "Mbabane, Eswatini");
+      assert.deepStrictEqual(allNumbers, ["+268 7624 9547", "+268 7924 9547"]);
+
+      assert.strictEqual(sanitizeAuthenticEmail("mailto:fungai@fmcprojects.net?subject=Quote"), "fungai@fmcprojects.net");
+      assert.strictEqual(sanitizeAuthenticEmail("info@buildco.co.sz / accounts@buildco.co.sz"), "info@buildco.co.sz");
+      assert.strictEqual(sanitizeAuthenticEmail("hero-banner@2x.png"), undefined);
+      assert.strictEqual(sanitizeAuthenticEmail("errors@sentry.io"), undefined);
+    });
+
+    it("detects CIC Eswatini contractor queries and formats official CIC records cleanly", () => {
+      assert.strictEqual(
+        shouldQueryCicEswatiniDirectory({ category: "Construction", city: "Mbabane", country: "Eswatini" }),
+        true
+      );
+      assert.strictEqual(
+        shouldQueryCicEswatiniDirectory({ keywords: "https://www.cic.co.sz/contractors/contractors-directory/" }),
+        true
+      );
+      assert.strictEqual(
+        shouldQueryCicEswatiniDirectory({ category: "Restaurants", city: "Austin", country: "USA" }),
+        false
+      );
+
+      const formatted = formatCicRecordAsRawBusiness(
+        {
+          register_id: 101,
+          register_cert_no: "CIC-B4-0812",
+          register_category: "Building",
+          register_specialisation: "General Building Contractors",
+          register_grade: "B4",
+          register_company: "10 X Enterprises (Pty) Ltd",
+          register_telephone: "24041234",
+          register_mobile: "76249547 / 79249547",
+          register_email: "mbongenichlophe@gmail.com",
+          register_physical_address: "Plot 124 Industrial Sites / HHOHHO"
+        },
+        "Construction",
+        "Mbabane, Eswatini"
+      );
+
+      assert.strictEqual(formatted.name, "10 X Enterprises (Pty) Ltd");
+      assert.strictEqual(formatted.email, "mbongenichlophe@gmail.com");
+      assert.strictEqual(formatted.phone, "+268 7624 9547");
+      assert.deepStrictEqual(formatted.alternatePhones, ["+268 7924 9547", "+268 2404 1234"]);
+      assert.ok(formatted.address.includes("Hhohho, Eswatini"));
+      assert.strictEqual(formatted.sourceUrl, "https://www.cic.co.sz/contractors/contractors-directory/");
+    });
+
+    it("extracts Cloudflare cfemail, JSON-LD, obfuscated [at] emails, tel:, and WhatsApp contacts from HTML", () => {
+      // XOR encode "tenders@swazibuild.co.sz" with key 0x42
+      const key = 0x42;
+      const plain = "tenders@swazibuild.co.sz";
+      const encoded =
+        key.toString(16).padStart(2, "0") +
+        Array.from(plain)
+          .map(ch => (ch.charCodeAt(0) ^ key).toString(16).padStart(2, "0"))
+          .join("");
+
+      assert.strictEqual(decodeCloudflareEmail(encoded), plain);
+
+      const sampleHtml = `
+        <html>
+          <head>
+            <script type="application/ld+json">
+              {"@type":"LocalBusiness","name":"Swazi Build","email":"projects@swazibuild.co.sz","telephone":"+268 2404 5566"}
+            </script>
+          </head>
+          <body>
+            <a href="/cdn-cgi/l/email-protection" data-cfemail="${encoded}">Email Protected</a>
+            <p>Or write to accounts [at] swazibuild [dot] co [dot] sz</p>
+            <a href="tel:+26876112233">Call Us</a>
+            <a href="https://wa.me/26878112233">WhatsApp</a>
+            <a href="https://www.facebook.com/swazibuild">Facebook</a>
+          </body>
+        </html>
+      `;
+
+      const extracted = extractContactsFromHtml(sampleHtml, "https://swazibuild.co.sz/contact", "Swazi Build");
+      assert.ok(extracted.emails.includes("tenders@swazibuild.co.sz"));
+      assert.ok(extracted.emails.includes("projects@swazibuild.co.sz"));
+      assert.ok(extracted.phones.includes("+268 2404 5566"));
+      assert.ok(extracted.phones.includes("+268 7611 2233"));
+      assert.ok(extracted.phones.includes("+268 7811 2233"));
+      assert.ok(extracted.socialUrls.some(u => u.includes("facebook.com/swazibuild")));
+    });
+
+    it("wires /api/enrich-contacts across server.ts, Vercel handler, BusinessFinder, ProspectPipeline, and App", () => {
+      const serverSrc = fs.readFileSync(path.resolve(process.cwd(), "server.ts"), "utf-8");
+      assert.ok(serverSrc.includes('app.post("/api/enrich-contacts"'), "server.ts must expose POST /api/enrich-contacts");
+      assert.ok(serverSrc.includes("fetchCicEswatiniContractors") && serverSrc.includes("deepLookupContactsForBusinesses"));
+
+      const vercelCfg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), "vercel.json"), "utf-8"));
+      assert.ok(
+        (vercelCfg.rewrites || []).some((r: any) => r.source === "/api/enrich-contacts" && r.destination === "/api/enrich-contacts"),
+        "vercel.json must route /api/enrich-contacts"
+      );
+
+      const enrichApiSrc = fs.readFileSync(path.resolve(process.cwd(), "api/enrich-contacts.ts"), "utf-8");
+      assert.ok(enrichApiSrc.includes('req.url = "/api/enrich-contacts"'));
+
+      const finderSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/BusinessFinder.tsx"), "utf-8");
+      assert.ok(finderSrc.includes("Deep Contact Lookup") && finderSrc.includes("Lookup Contact"));
+
+      const pipelineSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/ProspectPipeline.tsx"), "utf-8");
+      assert.ok(pipelineSrc.includes("Deep Lookup Email & Phone") && pipelineSrc.includes("Deep Lookup Missing Contacts"));
+
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), "src/App.tsx"), "utf-8");
+      assert.ok(appSrc.includes('authedFetch("/api/enrich-contacts"'));
+    });
+  });
+
+  describe("O. Universal Multi-Category & Global Location Contact Lookup", () => {
+    it("formats national and international phone numbers across global non-Eswatini markets", () => {
+      const tzPhone = validateAndFormatPhone("0754829103", "Dar es Salaam, Tanzania");
+      assert.strictEqual(tzPhone.isValid, true);
+      assert.strictEqual(tzPhone.formattedPhone, "+255 75 482 9103");
+
+      const ukPhone = validateAndFormatPhone("020 7123 4820", "London, United Kingdom");
+      assert.strictEqual(ukPhone.isValid, true);
+      assert.ok(ukPhone.formattedPhone.startsWith("+44"));
+
+      const usPhone = validateAndFormatPhone("(512) 480-9120", "Austin, TX, USA");
+      assert.strictEqual(usPhone.isValid, true);
+      assert.ok(usPhone.formattedPhone.startsWith("+1"));
+
+      const mxPhone = validateAndFormatPhone("+52 55 4160 8820", "Mexico City, Mexico");
+      assert.strictEqual(mxPhone.isValid, true);
+      assert.ok(mxPhone.formattedPhone.startsWith("+52"));
+    });
+
+    it("recovers entity-encoded emails, nested JSON-LD contactPoint (excluding fax), and location-aware local phones from HTML", () => {
+      const clinicHtml = `
+        <html>
+          <head>
+            <script type="application/ld+json">
+              {
+                "@context": "https://schema.org",
+                "@type": "MedicalClinic",
+                "name": "Savannah Dental Practice",
+                "faxNumber": "+254 20 5550199",
+                "contactPoint": {
+                  "@type": "ContactPoint",
+                  "telephone": "0722123456",
+                  "email": "appointments@savannahdental.co.ke"
+                }
+              }
+            </script>
+          </head>
+          <body>
+            <nav>
+              <a href="/about-us">About Our Team</a>
+              <a href="/contact-us">Book & Contact Us</a>
+              <a href="/impressum">Legal Impressum</a>
+              <a href="https://external-partner.org">Partner</a>
+            </nav>
+            <p>Email: &#114;&#101;&#99;&#101;&#112;&#116;&#105;&#111;&#110;&#64;&#115;&#97;&#118;&#97;&#110;&#110;&#97;&#104;&#100;&#101;&#110;&#116;&#97;&#108;&#46;&#99;&#111;&#46;&#107;&#101;</p>
+          </body>
+        </html>
+      `;
+
+      const extracted = extractContactsFromHtml(
+        clinicHtml,
+        "https://savannahdental.co.ke/",
+        "Savannah Dental Practice",
+        "Nairobi, Kenya"
+      );
+
+      assert.ok(extracted.emails.includes("appointments@savannahdental.co.ke"), "Should extract nested contactPoint email");
+      assert.ok(extracted.emails.includes("reception@savannahdental.co.ke"), "Should decode HTML numeric entity email");
+      assert.ok(extracted.phones.some(p => p.startsWith("+254")), "Should format local Kenyan number via locationStr");
+      assert.ok(!extracted.phones.some(p => p.includes("5550199")), "Must exclude faxNumber from business phone extraction");
+
+      const navLinks = discoverContactLinksFromHtml(clinicHtml, "https://savannahdental.co.ke/");
+      assert.ok(navLinks.some(u => u.endsWith("/contact-us")), "Must discover /contact-us link");
+      assert.ok(navLinks.some(u => u.endsWith("/impressum")), "Must discover /impressum link");
+      assert.ok(!navLinks.some(u => u.includes("external-partner.org")), "Must keep discovered contact links same-domain");
+    });
+
+    it("validates category relevance and registry search hints across non-construction industries globally", () => {
+      const tourRel = validateSearchRelevance(
+        {
+          name: "Serengeti Horizon Safaris",
+          category: "Travel Agency",
+          address: "Arusha, Tanzania",
+          description: "Guided wildlife safari and mountain trekking expeditions."
+        },
+        { category: "Tour Operators", city: "Arusha", country: "Tanzania" }
+      );
+      assert.strictEqual(tourRel.categoryMatch, true);
+      assert.strictEqual(tourRel.locationMatch, true);
+
+      const salonRel = validateSearchRelevance(
+        {
+          name: "Velvet Crown Hair & Spa",
+          category: "Beauty Salon",
+          address: "Soho, London, United Kingdom",
+          description: "Luxury hair styling, manicure, and facial spa."
+        },
+        { category: "Salons", city: "London", country: "United Kingdom" }
+      );
+      assert.strictEqual(salonRel.categoryMatch, true);
+
+      const legalHint = getCategoryDirectoryHints("Lawyers", "London, United Kingdom");
+      assert.ok(legalHint.includes("Law Society") || legalHint.includes("Bar Association"));
+
+      const serverSrc = fs.readFileSync(path.resolve(process.cwd(), "server.ts"), "utf-8");
+      assert.ok(serverSrc.includes("fetchGlobalOsmBusinesses"), "server.ts must integrate global OSM discovery");
+      assert.ok(serverSrc.includes("getCategoryDirectoryHints"), "server.ts must use industry-specific registry hints");
     });
   });
 

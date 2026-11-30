@@ -569,3 +569,66 @@ export function compareProspectPrioritization(a: Business, b: Business): number 
   const ratingB = b.rating ?? 0;
   return ratingB - ratingA;
 }
+
+export type ProspectSortOption = "priority" | "opportunity" | "lastContacted" | "rating" | "name";
+
+export function getProspectOpportunityScore(business: Business): number {
+  if (typeof business.opportunityScore === "number" && Number.isFinite(business.opportunityScore)) {
+    return business.opportunityScore;
+  }
+  return calculateExplainableOpportunityScore(
+    business.presence,
+    business.rating,
+    business.reviewsCount,
+    business.name,
+    business.category,
+    business.phone,
+    business.evidence
+  ).totalScore;
+}
+
+function parseContactTimestamp(value?: string | null): number | null {
+  if (!value || typeof value !== "string") return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Sorts Prospect Pipeline leads by the selected sort mode.
+ * - "opportunity": descending by Opportunity Score
+ * - "lastContacted": ascending by Last Contacted timestamp (oldest first, uncontacted last)
+ */
+export function sortPipelineProspects(
+  prospects: Business[],
+  sortBy: ProspectSortOption
+): Business[] {
+  return [...prospects].sort((a, b) => {
+    if (sortBy === "priority") {
+      return compareProspectPrioritization(a, b);
+    }
+    if (sortBy === "opportunity") {
+      const oppDiff = getProspectOpportunityScore(b) - getProspectOpportunityScore(a);
+      if (oppDiff !== 0) return oppDiff;
+      return compareProspectPrioritization(a, b);
+    }
+    if (sortBy === "lastContacted") {
+      const timeA = parseContactTimestamp(a.lastContactedAt);
+      const timeB = parseContactTimestamp(b.lastContactedAt);
+      if (timeA !== null && timeB !== null) {
+        if (timeA !== timeB) return timeA - timeB;
+      } else if (timeA !== null || timeB !== null) {
+        return timeA === null ? 1 : -1;
+      }
+      return compareProspectPrioritization(a, b);
+    }
+    if (sortBy === "rating") {
+      const ratingDiff = (b.rating ?? 0) - (a.rating ?? 0);
+      if (ratingDiff !== 0) return ratingDiff;
+      return compareProspectPrioritization(a, b);
+    }
+    if (sortBy === "name") {
+      return (a.name || "").localeCompare(b.name || "");
+    }
+    return 0;
+  });
+}

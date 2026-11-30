@@ -195,6 +195,114 @@ const GLOBAL_COUNTRY_SPECS: GlobalCountryDialSpec[] = [
     countryName: "Brazil",
     dialCode: "55",
     keywords: ["brazil", "brasil", "sao paulo", "são paulo", "rio de janeiro", "brasilia", "curitiba"]
+  },
+  {
+    iso2: "TZ",
+    countryName: "Tanzania",
+    dialCode: "255",
+    keywords: ["tanzania", "dar es salaam", "arusha", "dodoma", "mwanza", "zanzibar"]
+  },
+  {
+    iso2: "UG",
+    countryName: "Uganda",
+    dialCode: "256",
+    keywords: ["uganda", "kampala", "entebbe", "jinja", "mbarara"]
+  },
+  {
+    iso2: "RW",
+    countryName: "Rwanda",
+    dialCode: "250",
+    keywords: ["rwanda", "kigali", "huye", "rubavu"]
+  },
+  {
+    iso2: "EG",
+    countryName: "Egypt",
+    dialCode: "20",
+    keywords: ["egypt", "cairo", "alexandria", "giza", "sharm el sheikh"]
+  },
+  {
+    iso2: "MA",
+    countryName: "Morocco",
+    dialCode: "212",
+    keywords: ["morocco", "casablanca", "rabat", "marrakech", "tangier", "fes"]
+  },
+  {
+    iso2: "SA",
+    countryName: "Saudi Arabia",
+    dialCode: "966",
+    keywords: ["saudi arabia", "riyadh", "jeddah", "dammam", "khobar", "makkah"]
+  },
+  {
+    iso2: "QA",
+    countryName: "Qatar",
+    dialCode: "974",
+    keywords: ["qatar", "doha", "al wakrah"]
+  },
+  {
+    iso2: "MY",
+    countryName: "Malaysia",
+    dialCode: "60",
+    keywords: ["malaysia", "kuala lumpur", "penang", "johor bahru", "petaling jaya"]
+  },
+  {
+    iso2: "ID",
+    countryName: "Indonesia",
+    dialCode: "62",
+    keywords: ["indonesia", "jakarta", "bali", "surabaya", "bandung", "medan"]
+  },
+  {
+    iso2: "PH",
+    countryName: "Philippines",
+    dialCode: "63",
+    keywords: ["philippines", "manila", "makati", "cebu", "davao", "quezon city"]
+  },
+  {
+    iso2: "TH",
+    countryName: "Thailand",
+    dialCode: "66",
+    keywords: ["thailand", "bangkok", "chiang mai", "phuket", "pattaya"]
+  },
+  {
+    iso2: "PL",
+    countryName: "Poland",
+    dialCode: "48",
+    keywords: ["poland", "polska", "warsaw", "warszawa", "krakow", "gdansk", "wroclaw"]
+  },
+  {
+    iso2: "SE",
+    countryName: "Sweden",
+    dialCode: "46",
+    keywords: ["sweden", "sverige", "stockholm", "gothenburg", "malmo"]
+  },
+  {
+    iso2: "NO",
+    countryName: "Norway",
+    dialCode: "47",
+    keywords: ["norway", "norge", "oslo", "bergen", "trondheim"]
+  },
+  {
+    iso2: "DK",
+    countryName: "Denmark",
+    dialCode: "45",
+    keywords: ["denmark", "danmark", "copenhagen", "aarhus", "odense"]
+  },
+  {
+    iso2: "MX",
+    countryName: "Mexico",
+    dialCode: "52",
+    keywords: ["mexico", "mexico city", "ciudad de mexico", "guadalajara", "monterrey", "cancun"]
+  },
+  {
+    iso2: "CO",
+    countryName: "Colombia",
+    dialCode: "57",
+    keywords: ["colombia", "bogota", "medellin", "cali", "cartagena"]
+  },
+  {
+    iso2: "AR",
+    countryName: "Argentina",
+    dialCode: "54",
+    keywords: ["argentina", "buenos aires", "cordoba", "rosario", "mendoza"]
   }
 ];
 
@@ -279,6 +387,20 @@ export function validateAndFormatPhone(
     return { formattedPhone: "Unlisted", isValid: false, isUnlisted: true };
   }
 
+  // Handle multi-number strings such as "76249547 / 79249547", "+268 2404 9848 / 8481", or comma/semicolon lists
+  if (/[\/|;,]|\bor\b/i.test(trimmed)) {
+    const parts = trimmed
+      .split(/[\/|;,]+|\bor\b/i)
+      .map((p) => p.trim())
+      .filter((p) => p.replace(/\D/g, "").length >= 7);
+    for (const part of parts) {
+      const candidateResult = validateAndFormatPhone(part, location);
+      if (candidateResult.isValid) {
+        return candidateResult;
+      }
+    }
+  }
+
   // Strip optional international exit prefix "00" if used without "+"
   let workingTrimmed = trimmed;
   if (workingTrimmed.startsWith("00") && !workingTrimmed.startsWith("000")) {
@@ -339,7 +461,7 @@ export function validateAndFormatPhone(
 
     // Valid national 8 digits
     if (digits.length === 8) {
-      if (/^(24|25|22|23|76|78|79|71|72)/.test(digits)) {
+      if (/^(21|22|23|24|25|26|71|72|76|77|78|79)/.test(digits)) {
         return {
           formattedPhone: `+268 ${digits.slice(0, 4)} ${digits.slice(4)}`,
           isValid: true,
@@ -788,8 +910,46 @@ export function validateAndFormatPhone(
     return { formattedPhone: workingTrimmed, isValid: true, isUnlisted: false };
   }
 
+  // Known global country spec with local trunk prefix '0' or explicit dialCode
+  if (spec && rawDigits.length >= 8 && rawDigits.length <= 14) {
+    let national = rawDigits;
+    if (national.startsWith(spec.dialCode) && national.length >= spec.dialCode.length + 7) {
+      national = national.slice(spec.dialCode.length);
+    } else if (national.startsWith("0")) {
+      national = national.slice(1);
+    }
+    if (national.length >= 7 && national.length <= 12) {
+      const grouped = national.length >= 8
+        ? `${national.slice(0, 2)} ${national.slice(2, 5)} ${national.slice(5)}`
+        : `${national.slice(0, 3)} ${national.slice(3)}`;
+      return { formattedPhone: `+${spec.dialCode} ${grouped}`, isValid: true, isUnlisted: false };
+    }
+  }
+
   // Otherwise, strictly mark as Unlisted to prevent fake/made-up numbers
   return { formattedPhone: "Unlisted", isValid: false, isUnlisted: true };
+}
+
+/**
+ * Extracts all unique valid formatted phone numbers from a multi-number directory string.
+ */
+export function extractAllFormattedPhones(
+  rawPhone: string | undefined | null,
+  location: string = ""
+): string[] {
+  if (!rawPhone || typeof rawPhone !== "string") return [];
+  const parts = rawPhone
+    .split(/[\/|;,]+|\bor\b/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const results: string[] = [];
+  for (const part of parts) {
+    const res = validateAndFormatPhone(part, location);
+    if (res.isValid && res.formattedPhone !== "Unlisted" && !results.includes(res.formattedPhone)) {
+      results.push(res.formattedPhone);
+    }
+  }
+  return results;
 }
 
 /**
@@ -802,7 +962,27 @@ export function sanitizeAuthenticEmail(
   businessName?: string
 ): string | undefined {
   if (!rawEmail || typeof rawEmail !== "string") return undefined;
-  const lower = rawEmail.trim().toLowerCase();
+
+  let cleaned = rawEmail
+    .trim()
+    .replace(/^mailto:/i, "")
+    .split("?")[0]
+    .replace(/^[<("']+|[>),.;:'"]+$/g, "")
+    .trim();
+
+  // If multiple emails are provided in one cell (e.g. "a@b.co.sz / c@b.co.sz" or comma-separated), inspect the first valid one
+  if (/[\/,;|\s]/.test(cleaned)) {
+    const candidates = cleaned.split(/[\/,;|\s]+/).map((c) => c.trim()).filter(Boolean);
+    if (candidates.length > 1) {
+      for (const candidate of candidates) {
+        const sanitized = sanitizeAuthenticEmail(candidate, businessName);
+        if (sanitized) return sanitized;
+      }
+      return undefined;
+    }
+  }
+
+  const lower = cleaned.toLowerCase();
 
   // Basic null/empty/unlisted checks
   if (
@@ -812,12 +992,12 @@ export function sanitizeAuthenticEmail(
     lower === "na" ||
     lower === "null" ||
     lower === "undefined" ||
-    lower === "" ||
     lower === "no email" ||
     lower === "no public email" ||
     lower === "not listed" ||
     lower === "unavailable" ||
-    lower === "unknown"
+    lower === "unknown" ||
+    lower === ""
   ) {
     return undefined;
   }
@@ -825,6 +1005,11 @@ export function sanitizeAuthenticEmail(
   // Validate standard email format RFC 5322 regex first
   const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
   if (!emailRegex.test(lower)) {
+    return undefined;
+  }
+
+  // Reject scraped image/code asset patterns like icon@2x.png or bundle.js
+  if (/\.(png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|pdf)$/i.test(lower)) {
     return undefined;
   }
 
@@ -864,7 +1049,12 @@ export function sanitizeAuthenticEmail(
     "yoursite.com",
     "none.com",
     "invalid.com",
-    "unknown.com"
+    "unknown.com",
+    "sentry.io",
+    "ingest.sentry.io",
+    "wixpress.com",
+    "w3.org",
+    "schema.org"
   ];
 
   if (
@@ -898,7 +1088,7 @@ export function sanitizeAuthenticEmail(
     }
   }
 
-  return rawEmail.trim();
+  return cleaned;
 }
 
 /**

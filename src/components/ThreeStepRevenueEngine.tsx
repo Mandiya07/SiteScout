@@ -289,6 +289,12 @@ Can I send you a quick preview link on WhatsApp or SMS right now so you can take
                   <option value="Salons, Barbershops & Spas">Salons, Barbershops &amp; Spas</option>
                   <option value="Law Firms & Accountants">Law Firms &amp; Accountants</option>
                   <option value="Medical, Dental & Clinics">Medical, Dental &amp; Clinics</option>
+                  <option value="Real Estate & Property Agencies">Real Estate &amp; Property Agencies</option>
+                  <option value="Tour Operators & Travel Agencies">Tour Operators &amp; Travel Agencies</option>
+                  <option value="Retailers & Boutiques">Retailers &amp; Boutiques</option>
+                  <option value="Schools & Academies">Schools &amp; Academies</option>
+                  <option value="Marketing & IT Agencies">Marketing &amp; IT Agencies</option>
+                  <option value="Transport & Logistics">Transport &amp; Logistics</option>
                   <option value="Gyms, Fitness & Yoga">Gyms, Fitness &amp; Yoga</option>
                 </select>
               </div>

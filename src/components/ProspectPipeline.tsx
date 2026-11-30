@@ -7,7 +7,7 @@ import {
   Calendar, CheckCircle2, Clock, Flame, Filter, Plus, FileText, 
   Sparkles, ExternalLink, RefreshCw, XCircle, AlertCircle, Eye,
   Check, ChevronRight, Mail, ShieldCheck, Zap, Layers, History,
-  Award, ArrowUpDown, ClipboardCheck, Upload, FileSpreadsheet, Send, Loader2
+  Award, ArrowUpDown, ClipboardCheck, Upload, FileSpreadsheet, Send, Loader2, Radar
 } from "lucide-react";
 import DraftEmailModal from "./DraftEmailModal";
 import OpportunityScoreModal from "./OpportunityScoreModal";
@@ -22,7 +22,8 @@ import {
 } from "../lib/prospectCrm";
 import { 
   evaluateProspectQualification, 
-  compareProspectPrioritization 
+  ProspectSortOption,
+  sortPipelineProspects
 } from "../lib/prospectQualification";
 import { buildProspectContactProfile } from "../lib/prospectContactValidation";
 
@@ -50,6 +51,15 @@ interface ProspectPipelineProps {
     provider?: string;
     sentAt?: string;
   }) => void;
+  onDeepLookupContacts?: (
+    targets: Business[],
+    context?: { city?: string; country?: string; category?: string }
+  ) => Promise<{
+    businesses: Business[];
+    emailsDiscovered: number;
+    phonesDiscovered: number;
+    websitesDiscovered: number;
+  } | void>;
   userSites: GeneratedSite[];
   userId?: string;
   userName?: string;
@@ -65,13 +75,14 @@ export default function ProspectPipeline({
   onOpenReviewQueue,
   onImportLeads,
   onOutreachSent,
+  onDeepLookupContacts,
   userSites,
   userId,
   userName
 }: ProspectPipelineProps) {
   const [selectedStatus, setSelectedStatus] = useState<string>("all");
   const [qualificationFilter, setQualificationFilter] = useState<string>("all");
-  const [sortBy, setSortBy] = useState<"priority" | "opportunity" | "rating" | "name">("priority");
+  const [sortBy, setSortBy] = useState<ProspectSortOption>("priority");
   const [searchTerm, setSearchTerm] = useState<string>("");
   const [showCsvImportModal, setShowCsvImportModal] = useState<boolean>(false);
   const [editingNotesId, setEditingNotesId] = useState<string | null>(null);
@@ -79,6 +90,9 @@ export default function ProspectPipeline({
   const [schedulingBizId, setSchedulingBizId] = useState<string | null>(null);
   const [draftEmailBiz, setDraftEmailBiz] = useState<Business | null>(null);
   const [sendingDemoBizId, setSendingDemoBizId] = useState<string | null>(null);
+  const [enrichingBizId, setEnrichingBizId] = useState<string | null>(null);
+  const [enrichingPipelineBatch, setEnrichingPipelineBatch] = useState<boolean>(false);
+  const [pipelineLookupNotice, setPipelineLookupNotice] = useState<string | null>(null);
   const [quickSendFeedback, setQuickSendFeedback] = useState<Record<string, { type: "success" | "error"; text: string }>>({});
   
   // Phase 5 Modals & Drawers
@@ -92,7 +106,7 @@ export default function ProspectPipeline({
   const realProspects = useMemo(() => prospects.filter(p => !isDemoBiz(p)), [prospects]);
 
   const filteredProspects = useMemo(() => {
-    return prospects.filter((p) => {
+    const matching = prospects.filter((p) => {
       // Exclude any demo or synthetic record
       if (isDemoBiz(p)) return false;
 
@@ -108,25 +122,8 @@ export default function ProspectPipeline({
         p.category.toLowerCase().includes(searchTerm.toLowerCase()) ||
         p.address.toLowerCase().includes(searchTerm.toLowerCase());
       return matchesStatus && matchesQual && matchesSearch;
-    }).sort((a, b) => {
-      if (sortBy === "priority") {
-        return compareProspectPrioritization(a, b);
-      }
-      if (sortBy === "opportunity") {
-        const oppA = a.opportunityScore ?? 0;
-        const oppB = b.opportunityScore ?? 0;
-        return oppB - oppA;
-      }
-      if (sortBy === "rating") {
-        const rA = a.rating ?? 0;
-        const rB = b.rating ?? 0;
-        return rB - rA;
-      }
-      if (sortBy === "name") {
-        return (a.name || "").localeCompare(b.name || "");
-      }
-      return 0;
     });
+    return sortPipelineProspects(matching, sortBy);
   }, [prospects, selectedStatus, qualificationFilter, searchTerm, sortBy]);
 
   const handleStageChange = (business: Business, newStage: CanonicalSalesStage) => {
@@ -277,6 +274,57 @@ export default function ProspectPipeline({
     }
   };
 
+  const handleDeepLookupCard = async (biz: Business) => {
+    if (!onDeepLookupContacts || enrichingBizId) return;
+    setEnrichingBizId(biz.id);
+    try {
+      const res = await onDeepLookupContacts([biz], { category: biz.category });
+      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      const emailsFound = stats.emailsDiscovered || 0;
+      const phonesFound = stats.phonesDiscovered || 0;
+      setQuickSendFeedback(prev => ({
+        ...prev,
+        [biz.id]: {
+          type: "success",
+          text: emailsFound > 0 || phonesFound > 0
+            ? `Deep lookup found ${emailsFound} email(s) and ${phonesFound} phone(s).`
+            : "Checked official registries & web sources; no new contact details found."
+        }
+      }));
+    } catch (err: any) {
+      setQuickSendFeedback(prev => ({
+        ...prev,
+        [biz.id]: { type: "error", text: err?.message || "Contact lookup failed." }
+      }));
+    } finally {
+      setEnrichingBizId(null);
+    }
+  };
+
+  const handleDeepLookupMissingPipeline = async () => {
+    if (!onDeepLookupContacts || enrichingPipelineBatch) return;
+    const missing = filteredProspects
+      .filter(b => !b.email || !b.email.includes("@") || !b.phone || b.phone === "Unlisted")
+      .slice(0, 20);
+    if (missing.length === 0) {
+      setPipelineLookupNotice("All visible prospects already list email and phone contact details.");
+      return;
+    }
+    setEnrichingPipelineBatch(true);
+    setPipelineLookupNotice(null);
+    try {
+      const res = await onDeepLookupContacts(missing);
+      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      setPipelineLookupNotice(
+        `Deep lookup scanned ${missing.length} prospects: ${stats.emailsDiscovered || 0} email(s) and ${stats.phonesDiscovered || 0} phone(s) discovered.`
+      );
+    } catch (err: any) {
+      setPipelineLookupNotice(err?.message || "Deep contact lookup failed.");
+    } finally {
+      setEnrichingPipelineBatch(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header & Controls */}
@@ -328,16 +376,21 @@ export default function ProspectPipeline({
             <option value="DISQUALIFIED">Disqualified</option>
           </select>
 
-          <select
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as any)}
-            className="px-3 py-2 text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
-          >
-            <option value="priority">Sort: Priority Rank</option>
-            <option value="opportunity">Sort: Opportunity Score</option>
-            <option value="rating">Sort: Review Rating</option>
-            <option value="name">Sort: Name (A-Z)</option>
-          </select>
+          <div className="relative flex items-center">
+            <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 pointer-events-none absolute left-3" />
+            <select
+              aria-label="Sort prospects"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as ProspectSortOption)}
+              className="pl-8 pr-3 py-2 text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 cursor-pointer"
+            >
+              <option value="priority">Sort: Priority Rank</option>
+              <option value="opportunity">Sort: Opportunity Score (High to Low)</option>
+              <option value="lastContacted">Sort: Last Contacted (Oldest First)</option>
+              <option value="rating">Sort: Review Rating</option>
+              <option value="name">Sort: Name (A-Z)</option>
+            </select>
+          </div>
 
           {onOpenReviewQueue && (
             <button
@@ -363,11 +416,32 @@ export default function ProspectPipeline({
 
       {/* Verified Real Pipeline Indicator */}
       <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-slate-100/70 dark:bg-slate-900/60 rounded-xl border border-slate-200 dark:border-slate-800">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold bg-emerald-600 text-white shadow-xs">
             <CheckCircle2 className="w-3.5 h-3.5" />
             Verified Live Pipeline ({realProspects.length} Prospects)
           </span>
+          {onDeepLookupContacts && realProspects.some(b => !b.email || !b.email.includes("@") || !b.phone || b.phone === "Unlisted") && (
+            <button
+              type="button"
+              disabled={enrichingPipelineBatch}
+              onClick={handleDeepLookupMissingPipeline}
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white shadow-xs transition-colors cursor-pointer"
+              title="Run vigorous deep lookup across registries, company sites, and web search for prospects missing email/phone"
+            >
+              {enrichingPipelineBatch ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Radar className="w-3.5 h-3.5" />
+              )}
+              <span>{enrichingPipelineBatch ? "Looking Up Contacts..." : "Deep Lookup Missing Contacts"}</span>
+            </button>
+          )}
+          {pipelineLookupNotice && (
+            <span className="text-[11px] font-medium text-blue-700 dark:text-blue-300">
+              {pipelineLookupNotice}
+            </span>
+          )}
         </div>
         <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-semibold flex items-center gap-1.5">
           <span>✨ 100% Verified Real Directory Leads • Ready for Pitching</span>
@@ -864,6 +938,24 @@ export default function ProspectPipeline({
                     >
                       {quickSendFeedback[biz.id].text}
                     </p>
+                  )}
+
+                  {/* Deep Contact Lookup when email or phone is missing */}
+                  {onDeepLookupContacts && (!biz.email || !biz.email.includes("@") || !biz.phone || biz.phone === "Unlisted") && (
+                    <button
+                      type="button"
+                      disabled={enrichingBizId === biz.id}
+                      onClick={() => handleDeepLookupCard(biz)}
+                      className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-all cursor-pointer"
+                      title="Search trade registries, business websites, and web sources for missing email/phone"
+                    >
+                      {enrichingBizId === biz.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                      ) : (
+                        <Radar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                      )}
+                      <span>{enrichingBizId === biz.id ? "Looking Up Contacts..." : "Deep Lookup Email & Phone"}</span>
+                    </button>
                   )}
 
                   {/* AI Email Drafter based on Digital Gaps */}

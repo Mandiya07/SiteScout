@@ -65,15 +65,31 @@ export function validateSearchRelevance(
     } else {
       // Common subcategories / synonym matching
       const catSynonyms: Record<string, string[]> = {
-        plumbing: ["plumber", "drain", "water", "pipe", "sanitary", "geyser"],
+        plumbing: ["plumber", "drain", "water", "pipe", "sanitary", "geyser", "hvac", "heating"],
         electrician: ["electrical", "power", "wiring", "solar", "lighting", "wiremen"],
-        construction: ["civil", "builder", "contractor", "building", "paving", "joinery", "architectural"],
-        restaurant: ["food", "bistro", "dining", "diner", "cafe", "grill", "steakhouse", "cuisine", "tapas", "eatery"],
-        salon: ["barber", "hair", "beauty", "spa", "aesthetics", "nails", "massage", "wellness"],
-        auto: ["mechanic", "car", "dealership", "garage", "workshop", "motor", "vehicle", "bakkie", "tyre"],
-        accounting: ["tax", "audit", "bookkeeping", "finance", "cfo", "payroll"],
-        legal: ["law", "attorney", "advocate", "notary", "court", "litigation"],
-        medical: ["clinic", "doctor", "dental", "health", "pharmacy", "optometry"]
+        construction: ["civil", "builder", "contractor", "building", "paving", "joinery", "architectural", "roofing", "renovation"],
+        restaurant: ["food", "bistro", "dining", "diner", "cafe", "grill", "steakhouse", "cuisine", "tapas", "eatery", "bakery", "cater"],
+        caterer: ["catering", "food service", "banquet", "kitchen", "bakery", "chef"],
+        salon: ["barber", "hair", "beauty", "spa", "aesthetics", "nails", "massage", "wellness", "cosmetic", "grooming"],
+        auto: ["mechanic", "car", "dealership", "garage", "workshop", "motor", "vehicle", "bakkie", "tyre", "auto repair", "automotive"],
+        accounting: ["tax", "audit", "bookkeeping", "finance", "cfo", "payroll", "chartered accountant", "cpa"],
+        legal: ["law", "attorney", "advocate", "notary", "court", "litigation", "solicitor", "barrister"],
+        medical: ["clinic", "doctor", "dental", "dentist", "health", "pharmacy", "optometry", "physician", "therapy", "hospital"],
+        "real estate": ["property", "realtor", "estate agent", "letting", "rentals", "brokerage", "realty", "apartments"],
+        tour: ["travel", "safari", "tourism", "excursion", "hospitality", "lodge", "hotel", "resort", "booking"],
+        school: ["academy", "college", "training", "education", "tuition", "institute", "preschool", "montessori"],
+        retail: ["boutique", "store", "shop", "fashion", "apparel", "hardware", "wholesale", "electronics"],
+        funeral: ["mortuary", "parlour", "parlor", "casket", "memorial", "cremation"],
+        security: ["guard", "patrol", "cctv", "alarm", "surveillance", "armed response", "protection"],
+        cleaning: ["janitorial", "laundry", "maid", "hygiene", "pest control", "sanitation", "housekeeping"],
+        design: ["graphic", "branding", "creative", "studio", "illustration", "packaging", "logo"],
+        photo: ["photographer", "photography", "videography", "portrait", "studio", "wedding"],
+        print: ["printers", "printing", "signage", "sign company", "embroidery", "litho", "banners"],
+        marketing: ["social media", "agency", "digital", "seo", "advertising", "pr", "media"],
+        it: ["tech", "software", "computer", "msp", "cloud", "network", "repair", "cyber"],
+        event: ["planner", "wedding", "conference", "decor", "marquee", "dj"],
+        agriculture: ["farm", "agro", "agribusiness", "livestock", "poultry", "dairy", "forestry", "irrigation"],
+        transport: ["logistics", "freight", "courier", "haulage", "trucking", "moving", "shuttle", "delivery"]
       };
 
       for (const [key, syns] of Object.entries(catSynonyms)) {
@@ -403,7 +419,9 @@ export function normalizeSearchResult(
       photosStatus: "sufficient",
       descriptionQuality: "fair",
       openingHoursStatus: "missing",
-      contactCompleteness: rawBusiness.phone && rawBusiness.phone !== "Unlisted" ? "partial" : "missing"
+      contactCompleteness: (rawBusiness.phone && rawBusiness.phone !== "Unlisted" && rawEmail)
+        ? "complete"
+        : ((rawBusiness.phone && rawBusiness.phone !== "Unlisted") || rawEmail ? "partial" : "missing")
     },
     evidence: {
       checkedAt: retrievedAt,

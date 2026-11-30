@@ -3,7 +3,8 @@ import {
   Search, MapPin, ArrowRight, Filter, AlertCircle, Building2, 
   Download, Copy, Check, Sparkles, Layers, Phone, Globe, MessageSquare, 
   ShoppingBag, Calendar, Mail, Smartphone, ShieldAlert, Zap, SlidersHorizontal,
-  ChevronDown, Database, ExternalLink, CheckCircle2, XCircle, ChevronLeft, ChevronRight
+  ChevronDown, Database, ExternalLink, CheckCircle2, XCircle, ChevronLeft, ChevronRight,
+  Loader2, Radar
 } from 'lucide-react';
 import { Business, SearchFilters, DigitalDeficitAudit, GeneratedSite } from '../types';
 import { SearchHistorySidebar } from './SearchHistorySidebar';
@@ -16,6 +17,15 @@ interface BusinessFinderProps {
   onAnalyze: (business: Business) => void;
   userSites?: GeneratedSite[];
   onOpenPreview?: (site: GeneratedSite, business?: Business) => void;
+  onDeepLookupContacts?: (
+    targets: Business[],
+    context?: { city?: string; country?: string; category?: string }
+  ) => Promise<{
+    businesses: Business[];
+    emailsDiscovered: number;
+    phonesDiscovered: number;
+    websitesDiscovered: number;
+  } | void>;
 }
 
 const DIRECTORY_CATEGORIES = [
@@ -59,12 +69,13 @@ const DIRECTORY_SOURCES = [
 
 const LOCATION_PRESETS = [
   { country: "Eswatini", city: "Mbabane", label: "Mbabane, Eswatini" },
-  { country: "Eswatini", city: "Manzini", label: "Manzini, Eswatini" },
-  { country: "Eswatini", city: "Matsapha", label: "Matsapha Industrial, Eswatini" },
-  { country: "Eswatini", city: "Ezulwini", label: "Ezulwini Valley, Eswatini" },
   { country: "South Africa", city: "Johannesburg", label: "Johannesburg, SA" },
   { country: "United Kingdom", city: "London", label: "London, UK" },
-  { country: "USA", city: "Austin", label: "Austin, USA" }
+  { country: "USA", city: "Austin", label: "Austin, USA" },
+  { country: "Kenya", city: "Nairobi", label: "Nairobi, Kenya" },
+  { country: "Canada", city: "Toronto", label: "Toronto, Canada" },
+  { country: "UAE", city: "Dubai", label: "Dubai, UAE" },
+  { country: "Australia", city: "Sydney", label: "Sydney, Australia" }
 ];
 
 const DEFICIT_DEFINITIONS: { key: keyof DigitalDeficitAudit; label: string; icon: any; tip: string }[] = [
@@ -83,7 +94,7 @@ const DEFICIT_DEFINITIONS: { key: keyof DigitalDeficitAudit; label: string; icon
   { key: "missingContact", label: "No Contact Links", icon: Phone, tip: "No tel: or mailto: links detected on page" }
 ];
 
-export default function BusinessFinder({ businesses, loading, onSearch, onAnalyze, userSites = [], onOpenPreview }: BusinessFinderProps) {
+export default function BusinessFinder({ businesses, loading, onSearch, onAnalyze, userSites = [], onOpenPreview, onDeepLookupContacts }: BusinessFinderProps) {
   const [filters, setFilters] = useState<SearchFilters>({
     country: 'Eswatini',
     city: 'Mbabane',
@@ -107,6 +118,9 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
   const [showFiltersPanel, setShowFiltersPanel] = useState(true);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(20);
+  const [enrichingBatch, setEnrichingBatch] = useState<boolean>(false);
+  const [enrichingRowId, setEnrichingRowId] = useState<string | null>(null);
+  const [lookupFeedback, setLookupFeedback] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -316,6 +330,81 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
     }
   };
 
+  const handleBatchDeepContactLookup = async () => {
+    if (!onDeepLookupContacts || enrichingBatch) return;
+    const missingTargets = filteredAndSortedBusinesses.filter(
+      b => !hasAuthenticBusinessEmail(b) || !b.phone || b.phone === 'Unlisted'
+    );
+    const targets = (missingTargets.length > 0 ? missingTargets : paginatedBusinesses).slice(0, 20);
+    if (targets.length === 0) return;
+
+    setEnrichingBatch(true);
+    setLookupFeedback(null);
+    try {
+      const res = await onDeepLookupContacts(targets, {
+        city: filters.city,
+        country: filters.country,
+        category: filters.category
+      });
+      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      const emailsFound = stats.emailsDiscovered || 0;
+      const phonesFound = stats.phonesDiscovered || 0;
+      const websitesFound = stats.websitesDiscovered || 0;
+      if (emailsFound > 0 || phonesFound > 0 || websitesFound > 0) {
+        setLookupFeedback({
+          type: 'success',
+          text: `Deep contact lookup complete across ${targets.length} leads: ${emailsFound} email(s), ${phonesFound} phone(s), and ${websitesFound} website(s) discovered.`
+        });
+      } else {
+        setLookupFeedback({
+          type: 'info',
+          text: `Deep lookup checked registries and web sources for ${targets.length} leads; no additional public contacts were indexed.`
+        });
+      }
+    } catch (err: any) {
+      setLookupFeedback({
+        type: 'error',
+        text: err?.message || 'Deep contact lookup encountered an error.'
+      });
+    } finally {
+      setEnrichingBatch(false);
+    }
+  };
+
+  const handleSingleDeepContactLookup = async (biz: Business) => {
+    if (!onDeepLookupContacts || enrichingRowId) return;
+    setEnrichingRowId(biz.id);
+    setLookupFeedback(null);
+    try {
+      const res = await onDeepLookupContacts([biz], {
+        city: filters.city,
+        country: filters.country,
+        category: filters.category
+      });
+      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      const emailsFound = stats.emailsDiscovered || 0;
+      const phonesFound = stats.phonesDiscovered || 0;
+      if (emailsFound > 0 || phonesFound > 0) {
+        setLookupFeedback({
+          type: 'success',
+          text: `Found updated contact details for ${biz.name} (${emailsFound} email, ${phonesFound} phone).`
+        });
+      } else {
+        setLookupFeedback({
+          type: 'info',
+          text: `Checked registries & public pages for ${biz.name}; no new contact details published.`
+        });
+      }
+    } catch (err: any) {
+      setLookupFeedback({
+        type: 'error',
+        text: err?.message || `Contact lookup failed for ${biz.name}.`
+      });
+    } finally {
+      setEnrichingRowId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Persistent Search History Sidebar */}
@@ -349,7 +438,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
           {/* Quick Location Presets */}
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-[11px] font-semibold text-slate-400 mr-1">Quick Markets:</span>
-            {LOCATION_PRESETS.slice(0, 4).map(p => (
+            {LOCATION_PRESETS.map(p => (
               <button
                 key={p.label}
                 type="button"
@@ -392,7 +481,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
             <label className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
               Target High-Converting Industry Sectors
             </label>
-            <span className="text-[11px] text-slate-400">18 Specialized Business Niches</span>
+            <span className="text-[11px] text-slate-400">{DIRECTORY_CATEGORIES.length} Global Business Categories</span>
           </div>
           <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1 pb-1">
             {DIRECTORY_CATEGORIES.map(c => (
@@ -425,7 +514,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                 value={filters.country}
                 onChange={(e) => setFilters(f => ({ ...f, country: e.target.value }))}
                 className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-white focus:outline-none focus:border-blue-500 font-bold"
-                placeholder="E.g., Eswatini, South Africa"
+                placeholder="E.g., USA, United Kingdom, South Africa, Eswatini"
               />
             </div>
 
@@ -438,7 +527,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                 value={filters.city}
                 onChange={(e) => setFilters(f => ({ ...f, city: e.target.value }))}
                 className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-white focus:outline-none focus:border-blue-500 font-bold"
-                placeholder="E.g., Mbabane, Manzini"
+                placeholder="E.g., Austin, London, Johannesburg, Mbabane"
               />
             </div>
 
@@ -476,7 +565,20 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
               </select>
             </div>
 
-            <div className="flex flex-col justify-end">
+            <div className="sm:col-span-2 lg:col-span-2">
+              <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                Keywords or Directory URL (Optional)
+              </label>
+              <input
+                type="text"
+                value={filters.keywords || ''}
+                onChange={(e) => setFilters(f => ({ ...f, keywords: e.target.value }))}
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-white focus:outline-none focus:border-blue-500"
+                placeholder="E.g., Dental clinic, boutique hotel, plumbing, or paste any directory URL"
+              />
+            </div>
+
+            <div className="flex flex-col justify-end lg:col-span-3">
               <label className="flex items-center gap-2 px-1 py-3 cursor-pointer text-xs font-bold text-slate-700 dark:text-slate-300">
                 <input 
                   type="checkbox"
@@ -688,8 +790,25 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
             </div>
             
             <div className="flex flex-wrap items-center gap-2.5">
-              {/* Export Actions */}
-              <div className="flex items-center gap-1.5">
+              {/* Deep Contact Lookup & Export Actions */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onDeepLookupContacts && (
+                  <button
+                    type="button"
+                    onClick={handleBatchDeepContactLookup}
+                    disabled={enrichingBatch}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition-colors cursor-pointer"
+                    title="Deep lookup real emails and phone numbers from official trade registries, business websites, and web search"
+                  >
+                    {enrichingBatch ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Radar className="h-3.5 w-3.5" />
+                    )}
+                    <span>{enrichingBatch ? 'Deep Lookup Running...' : 'Deep Contact Lookup'}</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => handleExportSalesList('csv')}
@@ -731,6 +850,27 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
               </select>
             </div>
           </div>
+
+          {lookupFeedback && (
+            <div
+              className={`px-5 py-2.5 text-xs font-semibold border-b flex items-center justify-between gap-2 ${
+                lookupFeedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-900/50 dark:text-emerald-300'
+                  : lookupFeedback.type === 'error'
+                  ? 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/40 dark:border-rose-900/50 dark:text-rose-300'
+                  : 'bg-blue-50 border-blue-200 text-blue-800 dark:bg-blue-950/40 dark:border-blue-900/50 dark:text-blue-300'
+              }`}
+            >
+              <span>{lookupFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setLookupFeedback(null)}
+                className="text-[11px] underline opacity-80 hover:opacity-100 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
 
           {/* Strict Data Classification & Architecture Pipeline Branch Tabs */}
           {/* Architecture Pipeline Branch Tabs & Live Verified Scope */}
@@ -997,6 +1137,22 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                           );
                           return (
                             <div className="inline-flex flex-col sm:flex-row items-end sm:items-center gap-2 justify-end">
+                              {onDeepLookupContacts && (!hasAuthenticBusinessEmail(biz) || !biz.phone || biz.phone === "Unlisted") && (
+                                <button
+                                  type="button"
+                                  disabled={enrichingRowId === biz.id}
+                                  onClick={() => handleSingleDeepContactLookup(biz)}
+                                  className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-all cursor-pointer disabled:opacity-60"
+                                  title="Deep lookup public email & phone from official directories and web pages"
+                                >
+                                  {enrichingRowId === biz.id ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <Radar className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                                  )}
+                                  <span>{enrichingRowId === biz.id ? 'Checking...' : 'Lookup Contact'}</span>
+                                </button>
+                              )}
                               {existingSite && onOpenPreview && (
                                 <button
                                   type="button"

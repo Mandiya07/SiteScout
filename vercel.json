@@ -52,6 +52,14 @@
       "destination": "/api/send-demo-website"
     },
     {
+      "source": "/api/enrich-contacts",
+      "destination": "/api/enrich-contacts"
+    },
+    {
+      "source": "/api/enrich-contacts/(.*)",
+      "destination": "/api/enrich-contacts"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/index?__path=$1"
     },

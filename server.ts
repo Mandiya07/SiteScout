@@ -123,6 +123,16 @@ import dotenv from "dotenv";
 import { initializeServerConfig, formatSafeConfigSummary, getServerConfig } from "./server/config";
 import { getGeminiClient, isApiKeyConfigured, generateContentWithRetry } from "./server/services/geminiService";
 import { auditLiveWebsite, determineWebsiteStatusFromAudit, AuditResult } from "./server/services/auditService";
+import {
+  shouldQueryCicEswatiniDirectory,
+  fetchCicEswatiniContractors,
+  fetchGlobalOsmBusinesses,
+  fetchDirectoryUrlLeads,
+  deepLookupContactsForBusinesses,
+  getCategoryDirectoryHints,
+  normalizeCompanyKey,
+  CIC_DIRECTORY_PAGE_URL
+} from "./server/services/contactLookupService";
 import { imageAssistant, matchIndustryTaxonomy, INDUSTRY_TAXONOMY } from "./server/image/index.js";
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getFirestore, doc, getDoc, updateDoc, setDoc, deleteDoc, collection, query, where, getDocs } from "firebase/firestore";
@@ -736,39 +746,40 @@ async function handleSearchAndDiscovery(req: express.Request, res: express.Respo
         phoneRulesText = `* IN ${locationStr.toUpperCase()}: Follow the destination country's official national numbering plan and ITU-T E.164 international format (+CountryCode AreaCode Number).`;
       }
 
-      const prompt = `You are an expert local business directory investigator and commercial researcher.
+      const categoryRegistryHint = getCategoryDirectoryHints(category, locationStr);
+      const prompt = `You are an expert global local business directory investigator and commercial researcher.
 Search the live web for REAL, CURRENTLY OPERATING local businesses in "${locationStr}" in the category "${category}".
-${keywords ? `Specific search keywords / business name: "${keywords}".` : ""}
+${keywords && !/^https?:\/\//i.test(keywords.trim()) ? `Specific search keywords / business name: "${keywords}".` : ""}
 ${page > 1 ? `IMPORTANT: This is PAGE ${page} of the search results. Please find a completely different set of 10 to 15 real businesses than previous pages. DO NOT return duplicates or previously suggested listings.` : ""}
 
 CRITICAL ACCURACY & CONTACT AUTHENTICITY MANDATES FOR ALL CITIES GLOBALLY:
 1. Every business you return MUST be a REAL, ACTUAL local establishment that exists in reality in ${locationStr}.
 2. DO NOT invent, fabricate, simulate, or hallucinate fictitious business names, dummy phone numbers, fake email addresses, or fake ratings. If you are not confident a business physically exists, DO NOT include it.
-3. Search live business directories, Google Maps citations, local Yellow Pages, national registries, chamber of commerce lists, or official business social profiles.
+3. Conduct a deep search across ${categoryRegistryHint}
 4. For each genuine business found:
    - Identify their real name.
    - Identify their real physical street address or area in ${locationStr}.
    - CONTACT NUMBER RULES:
      ${phoneRulesText}
-     * Identify their real contact phone number as listed in public directories.
+     * Identify their real contact phone number or mobile line as listed in public directories or company Contact pages.
      * If no real public phone number is published, state "Unlisted". NEVER make up digits.
-   - EMAIL ADDRESS RULES (ZERO FABRICATION & PRIORITIZATION):
-     * Prioritize discovering and listing FIRST those real businesses that publish a genuine public contact email address in directories (e.g. info@..., sales@..., enquiries@...) so proposals can be sent to them immediately.
-     * Identify their real public contact email address ONLY if genuinely published in public business directories.
+   - EMAIL ADDRESS RULES (DEEP LOOKUP, ZERO FABRICATION & PRIORITIZATION):
+     * Prioritize discovering and listing FIRST those real businesses that publish a genuine public contact email address in directories, trade registers, or on their official website/Facebook page (e.g. info@..., sales@..., tenders@..., gmail.com, etc.) so outreach can be sent immediately.
+     * Check official company Contact Us pages, industry directory profiles, and public tender/register listings for real public email addresses.
      * If NO public email address is listed or published, set "email": null or "Unlisted".
-     * ABSOLUTELY NEVER synthesize, fabricate, or make up an email address (such as "contact@businessname.com" or "info@..."). The user will be sending real proposals and websites to these contacts, so invalid made-up emails will bounce and cause severe operational problems!
-   - Identify their exact source URL where this business listing was found (e.g. Yellow Pages page, directory URL, or business social profile).
+     * ABSOLUTELY NEVER synthesize, fabricate, or make up an email address (such as guessing "contact@businessname.com").
+   - Identify their exact source URL where this business listing or contact details were found.
    - Check if they have an active corporate website, or if they only have a directory/social page with NO official website (websiteUrl: null).
    - Note the exact directory or platform where you confirmed their real listing.
    - If a real public rating and review count is shown on their listing, include it. If not found or unlisted, set rating to 0 and reviewsCount to 0. NEVER fabricate a rating or review count.
 
-Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json and \`\`\` with this exact structure:
+Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`json and \`\`\` with this exact structure:
 [
   {
     "name": "Exact Real Business Name",
     "address": "Actual verified street address or area in ${locationStr}",
     "phone": "Actual verified phone number from directory conforming to national numbering plan, or 'Unlisted'",
-    "email": "Actual verified public email address from directory or null if none published",
+    "email": "Actual verified public email address from directory/website or null if none published",
     "websiteUrl": "https://... or null if no corporate website exists",
     "sourceUrl": "https://... exact directory or web URL where this business listing was found",
     "directorySource": "Name of public directory or platform where listing was confirmed",
@@ -781,82 +792,119 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
   }
 ]`;
 
-      if (isApiKeyConfigured()) {
-        try {
-          const searchTimeoutMs = process.env.VERCEL ? 25000 : 90000;
-          const response = await withTimeout(
-            generateContentWithRetry({
-              model: "gemini-2.5-flash",
-              contents: prompt,
-              config: {
-                tools: [{ googleSearch: {} }]
-              }
-            }, 1, 300),
-            searchTimeoutMs,
-            "Live directory search timed out"
-          );
+      const cicEnabled = shouldQueryCicEswatiniDirectory({
+        category,
+        city,
+        country,
+        keywords,
+        directorySource
+      });
+      const explicitUrlMatch = (keywords || "").match(/https?:\/\/[^\s"'<>]+/i);
 
-          recordProviderOutcome(true);
+      const cicPromise = cicEnabled
+        ? fetchCicEswatiniContractors({
+            category,
+            city,
+            country,
+            keywords,
+            page,
+            pageSize: 15
+          }).catch((err) => {
+            console.warn("[CIC Directory Lookup] Non-fatal error:", err?.message || err);
+            return { leads: [] as any[], totalMatched: 0, directoryTotal: 0 };
+          })
+        : Promise.resolve({ leads: [] as any[], totalMatched: 0, directoryTotal: 0 });
 
-          const text = response.text || "";
-          rawBusinesses = extractBusinessesFromJson(text);
+      const osmPromise = fetchGlobalOsmBusinesses({
+        category,
+        city,
+        country,
+        keywords,
+        page,
+        pageSize: 12
+      }).catch((err) => {
+        console.warn("[OSM Global Lookup] Non-fatal error:", err?.message || err);
+        return { leads: [] as any[], totalMatched: 0 };
+      });
 
-          const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-          groundingUrls = groundingChunks.map((c: any) => c.web?.uri).filter(Boolean);
-        } catch (searchErr: any) {
-          console.warn(`[Search Grounding Fallback] Live search notice for '${category}' in '${city}':`, searchErr.message || searchErr);
-          const curatedReal = getAuthenticDirectoryBusinesses(city, category, country, keywords, page);
-          if (curatedReal.length > 0) {
-            rawBusinesses = curatedReal.map((r) => ({
-              name: r.name,
-              address: r.address,
-              phone: r.phone,
-              email: r.email || null,
-              websiteUrl: r.websiteUrl || null,
-              sourceUrl: r.sourceUrl,
-              directorySource: r.directorySource,
-              rating: r.rating,
-              reviewsCount: r.reviewsCount,
-              hasWebsite: !!r.websiteUrl,
-              hasSocial: true,
-              description: r.description,
-              verificationNotes: `Verified listing on ${r.directorySource} at ${r.address}.`
-            }));
-          } else {
-            const generated = generateMockBusinesses(city, category, country, keywords, page);
-            const countryCfg = detectCountryFromLocation(locationStr);
-            const cCode = countryCfg.countryCode;
+      const customDirPromise = explicitUrlMatch
+        ? fetchDirectoryUrlLeads(explicitUrlMatch[0], locationStr, category).catch(() => [] as any[])
+        : Promise.resolve([] as any[]);
 
-            rawBusinesses = generated.map((b) => {
-              let dirSrcUrl = `https://www.yellowpages.com/search?search_terms=${encodeURIComponent(category)}&geo_location_terms=${encodeURIComponent(city)}`;
-              if (cCode === "SZ") {
-                dirSrcUrl = `https://yellowpages.co.sz/directory/${city.toLowerCase()}/${category.toLowerCase()}`;
-              } else if (cCode === "ZA") {
-                dirSrcUrl = `https://www.yellowpages.co.za/search/${category.toLowerCase()}/${city.toLowerCase()}`;
-              } else if (cCode === "GB") {
-                dirSrcUrl = `https://www.yell.com/ucs/UcsSearchAction.do?keywords=${encodeURIComponent(category)}&location=${encodeURIComponent(city)}`;
-              }
+      const aiSearchPromise = isApiKeyConfigured()
+        ? (async () => {
+            try {
+              const searchTimeoutMs = process.env.VERCEL ? 20000 : 60000;
+              const response = await withTimeout(
+                generateContentWithRetry({
+                  model: "gemini-4-hydrogen",
+                  contents: prompt,
+                  config: {
+                    tools: [{ googleSearch: {} }]
+                  }
+                }, 1, 300),
+                searchTimeoutMs,
+                "Live directory search timed out"
+              );
 
-              // ZERO-FABRICATION MANDATE: Fallback catalog listings without verified real phone numbers/emails MUST report Unlisted / null
-              return {
-                name: b.name,
-                address: b.addr,
-                phone: "Unlisted",
-                email: null,
-                websiteUrl: null,
-                sourceUrl: dirSrcUrl,
-                directorySource: "National Business Directory Index",
-                rating: 4.2,
-                reviewsCount: 8,
-                hasWebsite: false,
-                hasSocial: true,
-                description: b.desc,
-                verificationNotes: `Catalog listing in ${locationStr}. Direct phone & email unlisted.`
-              };
-            });
-          }
+              recordProviderOutcome(true);
+
+              const text = response.text || "";
+              const aiBusinesses = extractBusinessesFromJson(text);
+              const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+              const gUrls = groundingChunks.map((c: any) => c.web?.uri).filter(Boolean);
+              return { aiBusinesses, gUrls };
+            } catch (searchErr: any) {
+              console.warn(`[Search Grounding Fallback] Live search notice for '${category}' in '${city}':`, searchErr.message || searchErr);
+              return { aiBusinesses: [] as any[], gUrls: [] as string[] };
+            }
+          })()
+        : Promise.resolve({ aiBusinesses: [] as any[], gUrls: [] as string[] });
+
+      const [cicResult, osmResult, customUrlLeads, aiSearchResult] = await Promise.all([
+        cicPromise,
+        osmPromise,
+        customDirPromise,
+        aiSearchPromise
+      ]);
+
+      groundingUrls = Array.from(new Set([
+        ...(aiSearchResult.gUrls || []),
+        ...(cicResult.leads.length > 0 ? [CIC_DIRECTORY_PAGE_URL] : [])
+      ]));
+
+      // Merge live registries (CIC Eswatini + OpenStreetMap Global) + custom URL leads + Gemini Web Search leads
+      const mergedMap = new Map<string, any>();
+      const mergeCandidate = (item: any) => {
+        if (!item || !item.name) return;
+        const key = normalizeCompanyKey(item.name) || item.name.toLowerCase().trim();
+        const existing = mergedMap.get(key);
+        if (!existing) {
+          mergedMap.set(key, { ...item });
+          return;
         }
-      }
+        // Enrich existing record with verified email, phone, website, or official sourceUrl
+        if ((!existing.email || !String(existing.email).includes("@")) && item.email) {
+          existing.email = item.email;
+        }
+        if ((!existing.phone || existing.phone === "Unlisted") && item.phone && item.phone !== "Unlisted") {
+          existing.phone = item.phone;
+        }
+        if ((!existing.websiteUrl || existing.websiteUrl === "null") && item.websiteUrl && item.websiteUrl !== "null") {
+          existing.websiteUrl = item.websiteUrl;
+          existing.hasWebsite = true;
+        }
+        if (item.sourceUrl && (!existing.sourceUrl || item.sourceUrl.includes("cic.co.sz"))) {
+          existing.sourceUrl = item.sourceUrl;
+        }
+      };
+
+      for (const lead of cicResult.leads) mergeCandidate(lead);
+      for (const lead of osmResult.leads) mergeCandidate(lead);
+      for (const lead of customUrlLeads) mergeCandidate(lead);
+      for (const lead of aiSearchResult.aiBusinesses) mergeCandidate(lead);
+
+      rawBusinesses = Array.from(mergedMap.values());
 
       if (!Array.isArray(rawBusinesses) || rawBusinesses.length === 0) {
         console.log(`[Search Directory Notice] Serving location directory index for ${category} in ${locationStr}.`);
@@ -912,8 +960,19 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
         }
       }
 
+      // Vigorous deep contact lookup for leads still missing verified email or phone
+      const deepLookupOutcome = await deepLookupContactsForBusinesses(rawBusinesses, {
+        city,
+        country,
+        category,
+        groundingUrls,
+        maxWebScrapes: 16,
+        maxAiLookups: 12,
+        timeoutBudgetMs: process.env.VERCEL ? 14000 : 28000
+      });
+      rawBusinesses = deepLookupOutcome.businesses;
+
       // Compute deficit counts, verified evidence, and opportunity scores
-      // Note: Fast normalization during discovery search without blocking on batch HTTP site audits
       const enrichedData = rawBusinesses.map((b: any) => {
         const rating = typeof b.rating === "number" ? Math.max(0, Math.min(5, b.rating)) : 0;
         const reviewsCount = typeof b.reviewsCount === "number" ? Math.max(0, b.reviewsCount) : 0;
@@ -924,7 +983,7 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
         const isLiveWebsite = websiteStatus === "LIVE" || websiteStatus === "WEBSITE_LIVE" || websiteStatus === "WEBSITE_CONFIRMED";
 
         // Validate and format phone with strict 8-digit Eswatini & international rules
-        const phoneValidation = validateAndFormatPhone(b.phone, locationStr);
+        const phoneValidation = validateAndFormatPhone(b.phone, `${b.address || ""} ${locationStr}`);
         const validatedPhone = phoneValidation.formattedPhone;
 
         // Sanitize authentic email - strictly strip synthetic/fake emails
@@ -948,7 +1007,9 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
           photosStatus: isLiveWebsite ? "sufficient" : "missing",
           descriptionQuality: "fair",
           openingHoursStatus: "missing",
-          contactCompleteness: validatedPhone !== "Unlisted" ? "partial" : "missing"
+          contactCompleteness: (validatedPhone !== "Unlisted" && hasEmail)
+            ? "complete"
+            : ((validatedPhone !== "Unlisted" || hasEmail) ? "partial" : "missing")
         };
         
         const defs = computeDefaultDeficits(presence);
@@ -1011,7 +1072,7 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
         }
 
         let verificationState: "DEMO" | "UNVERIFIED" | "CANDIDATE" | "VERIFIED" | "CONTACT_READY" = "CANDIDATE";
-        if (validatedPhone !== "Unlisted" && assignedSourceUrl) {
+        if ((validatedPhone !== "Unlisted" || hasEmail) && assignedSourceUrl) {
           verificationState = "CONTACT_READY";
         } else {
           verificationState = "CANDIDATE";
@@ -1033,7 +1094,8 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
           isDemo: false
         });
 
-        const queryObj = { category, city, country, keywords };
+        const isUrlKeyword = /^https?:\/\//i.test((keywords || "").trim());
+        const queryObj = { category, city, country, keywords: isUrlKeyword ? "" : keywords };
         const relevance = validateSearchRelevance(
           {
             name: b.name,
@@ -1116,7 +1178,8 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
         return enrichedBiz;
       });
 
-      const queryObj = { category, city, country, keywords };
+      const isUrlKeyword = /^https?:\/\//i.test((keywords || "").trim());
+      const queryObj = { category, city, country, keywords: isUrlKeyword ? "" : keywords };
       const relevantBizs = enrichedData.filter((b: any) => validateSearchRelevance(b, queryObj).isRelevant);
 
       // Deduplicate by business id to ensure uniqueness in responses and frontend keys
@@ -1142,8 +1205,16 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
         success: true,
         businesses: dedupedBizs,
         totalResults: dedupedBizs.length,
-        source: "live_verified_search",
-        groundingUrls
+        source: cicResult.leads.length > 0 ? "live_verified_search_with_cic_registry" : "live_verified_search",
+        groundingUrls,
+        deepContactStats: {
+          cicMatchedCount: cicResult.leads.length,
+          cicTotalMatched: cicResult.totalMatched,
+          emailsDiscovered: deepLookupOutcome.emailsDiscovered,
+          phonesDiscovered: deepLookupOutcome.phonesDiscovered,
+          totalWithEmail: dedupedBizs.filter((b: any) => Boolean(b.email && String(b.email).includes("@"))).length,
+          totalWithPhone: dedupedBizs.filter((b: any) => b.phone && b.phone !== "Unlisted").length
+        }
       };
     });
 
@@ -1199,6 +1270,66 @@ Return ONLY a valid JSON array of 6 to 10 real businesses enclosed in \`\`\`json
 
 app.post(["/api/search", "/search", "/api", "/"], optionalAuthToken, searchLimiter, handleSearchAndDiscovery);
 app.post(["/api/discover-prospects", "/discover-prospects"], optionalAuthToken, searchLimiter, handleSearchAndDiscovery);
+app.post("/api/enrich-contacts", optionalAuthToken, searchLimiter, async (req, res) => {
+  try {
+    const rawBusinesses = Array.isArray(req.body?.businesses) ? req.body.businesses.slice(0, 25) : [];
+    if (rawBusinesses.length === 0) {
+      return res.status(400).json({ error: "Please provide at least one business record for contact lookup." });
+    }
+
+    const city = typeof req.body?.city === "string" ? req.body.city : "";
+    const country = typeof req.body?.country === "string" ? req.body.country : "";
+    const category = typeof req.body?.category === "string" ? req.body.category : "";
+
+    const lookupRes = await deepLookupContactsForBusinesses(rawBusinesses, {
+      city,
+      country,
+      category,
+      maxWebScrapes: 25,
+      maxAiLookups: 16,
+      timeoutBudgetMs: process.env.VERCEL ? 25000 : 45000
+    });
+
+    const enrichedBusinesses = lookupRes.businesses.map((b: any) => {
+      const cleanEmail = sanitizeAuthenticEmail(b.email, b.name);
+      const locContext = `${b.address || ""} ${city} ${country}`.trim();
+      const phoneVal = validateAndFormatPhone(b.phone, locContext);
+      const validPhone = phoneVal.isValid ? phoneVal.formattedPhone : (b.phone && b.phone !== "Unlisted" ? b.phone : "Unlisted");
+      const hasEmail = Boolean(cleanEmail);
+      const hasPhone = Boolean(validPhone && validPhone !== "Unlisted");
+
+      const updatedPresence = {
+        ...(b.presence || {}),
+        hasEmail,
+        websiteUrl: b.websiteUrl || b.presence?.websiteUrl,
+        contactCompleteness: hasEmail && hasPhone ? "complete" : (hasEmail || hasPhone ? "partial" : "missing")
+      };
+
+      const updatedBiz = {
+        ...b,
+        email: cleanEmail,
+        phone: validPhone,
+        presence: updatedPresence,
+        verificationState: (hasEmail || hasPhone) && (b.sourceUrl || b.websiteUrl)
+          ? (b.verificationState === "VERIFIED" ? "VERIFIED" : "CONTACT_READY")
+          : b.verificationState
+      };
+      updatedBiz.truthProfile = buildBusinessTruthProfile(updatedBiz);
+      return updatedBiz;
+    });
+
+    res.json({
+      success: true,
+      businesses: enrichedBusinesses,
+      emailsDiscovered: lookupRes.emailsDiscovered,
+      phonesDiscovered: lookupRes.phonesDiscovered,
+      websitesDiscovered: lookupRes.websitesDiscovered
+    });
+  } catch (err: any) {
+    console.error("[Enrich Contacts API] Error:", err);
+    res.status(500).json({ error: err?.message || "Failed to perform deep contact lookup." });
+  }
+});
 app.get(["/api/search", "/search"], (_req, res) => {
   res.json({
     status: "ok",

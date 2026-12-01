@@ -121,7 +121,14 @@ import path from "path";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import { initializeServerConfig, formatSafeConfigSummary, getServerConfig } from "./server/config";
-import { getGeminiClient, isApiKeyConfigured, generateContentWithRetry } from "./server/services/geminiService";
+import {
+  getGeminiClient,
+  isApiKeyConfigured,
+  generateContentWithRetry,
+  isGeminiQuotaCoolingDown,
+  getGeminiQuotaCooldownSeconds,
+  isQuotaExceededError
+} from "./server/services/geminiService";
 import { auditLiveWebsite, determineWebsiteStatusFromAudit, AuditResult } from "./server/services/auditService";
 import {
   shouldQueryCicEswatiniDirectory,
@@ -595,6 +602,95 @@ function resolveEffectiveCategory(category: string = "Construction", keywords: s
   return category;
 }
 
+const US_STATE_ABBREVS = new Set([
+  "al", "ak", "az", "ar", "ca", "co", "ct", "de", "fl", "ga", "hi", "id", "il", "in", "ia", "ks", "ky", "la",
+  "me", "md", "ma", "mi", "mn", "ms", "mo", "mt", "ne", "nv", "nh", "nj", "nm", "ny", "nc", "nd", "oh", "ok",
+  "or", "pa", "ri", "sc", "sd", "tn", "tx", "ut", "vt", "va", "wa", "wv", "wi", "wy", "dc"
+]);
+
+const COUNTRY_SUFFIX_ALIASES: Record<string, string> = {
+  usa: "USA",
+  us: "USA",
+  "u.s.": "USA",
+  "u.s.a.": "USA",
+  "united states": "USA",
+  "united states of america": "USA",
+  uk: "United Kingdom",
+  "u.k.": "United Kingdom",
+  "united kingdom": "United Kingdom",
+  england: "United Kingdom",
+  scotland: "United Kingdom",
+  wales: "United Kingdom",
+  sa: "South Africa",
+  rsa: "South Africa",
+  "south africa": "South Africa",
+  eswatini: "Eswatini",
+  swaziland: "Eswatini",
+  uae: "UAE",
+  "united arab emirates": "UAE",
+  kenya: "Kenya",
+  canada: "Canada",
+  australia: "Australia",
+  nigeria: "Nigeria",
+  ghana: "Ghana",
+  botswana: "Botswana",
+  namibia: "Namibia",
+  zambia: "Zambia",
+  zimbabwe: "Zimbabwe",
+  tanzania: "Tanzania",
+  germany: "Germany",
+  france: "France",
+  india: "India",
+  singapore: "Singapore",
+  "new zealand": "New Zealand",
+  ireland: "Ireland",
+  mexico: "Mexico",
+  brazil: "Brazil"
+};
+
+function parseCityAndCountryInputs(
+  rawCityInput: unknown,
+  rawCountryInput: unknown,
+  defaultCity: string = "Mbabane",
+  defaultCountry: string = "Eswatini"
+): { city: string; country: string } {
+  let city = typeof rawCityInput === "string" ? rawCityInput.trim() : "";
+  let country = typeof rawCountryInput === "string" ? rawCountryInput.trim() : "";
+
+  if (!city && !country) {
+    return { city: defaultCity, country: defaultCountry };
+  }
+
+  if (city.includes(",")) {
+    const parts = city.split(",").map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      const last = parts[parts.length - 1];
+      const lastLower = last.toLowerCase();
+      if (COUNTRY_SUFFIX_ALIASES[lastLower]) {
+        if (!country) country = COUNTRY_SUFFIX_ALIASES[lastLower];
+        city = parts.slice(0, -1).join(", ");
+      } else if (US_STATE_ABBREVS.has(lastLower)) {
+        if (!country) country = "USA";
+      } else if (!country && parts.length === 2 && last.length > 2) {
+        country = last;
+        city = parts[0];
+      }
+    }
+  }
+
+  if (!country && city) {
+    const spec = detectGlobalDialSpec(city);
+    if (spec?.countryName) {
+      country = spec.countryName;
+    }
+  }
+
+  return {
+    city: city || defaultCity,
+    country
+  };
+}
+
 // Module 3 & 4 API: Real Live Business Directory Search & Discovery
 async function handleSearchAndDiscovery(req: express.Request, res: express.Response) {
   const validation = validateSearchPayload(req.body);
@@ -611,9 +707,11 @@ async function handleSearchAndDiscovery(req: express.Request, res: express.Respo
   const rawKeywords = rawBody.keywords || "";
   const effectiveCategory = resolveEffectiveCategory(rawCategory, rawKeywords);
 
+  const parsedLocation = parseCityAndCountryInputs(rawBody.city, rawBody.country);
+  const city = parsedLocation.city;
+  const country = parsedLocation.country;
+
   const { 
-    country = "Eswatini", 
-    city = "Mbabane", 
     town = "", 
     radius = "15",
     page = 1,
@@ -695,7 +793,7 @@ async function handleSearchAndDiscovery(req: express.Request, res: express.Respo
       statusCode: 503
     });
 
-    console.warn(`[Circuit Breaker] Search provider circuit is OPEN. Fast failing.`);
+    console.log(`[Circuit Breaker] Search provider circuit is OPEN. Fast failing.`);
     return res.status(503).json({
       success: false,
       correlationId,
@@ -810,7 +908,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             page,
             pageSize: 15
           }).catch((err) => {
-            console.warn("[CIC Directory Lookup] Non-fatal error:", err?.message || err);
+            console.log("[CIC Directory Lookup] Non-fatal error:", err?.message || err);
             return { leads: [] as any[], totalMatched: 0, directoryTotal: 0 };
           })
         : Promise.resolve({ leads: [] as any[], totalMatched: 0, directoryTotal: 0 });
@@ -823,7 +921,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         page,
         pageSize: 12
       }).catch((err) => {
-        console.warn("[OSM Global Lookup] Non-fatal error:", err?.message || err);
+        console.log("[OSM Global Lookup] Non-fatal error:", err?.message || err);
         return { leads: [] as any[], totalMatched: 0 };
       });
 
@@ -831,35 +929,67 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         ? fetchDirectoryUrlLeads(explicitUrlMatch[0], locationStr, category).catch(() => [] as any[])
         : Promise.resolve([] as any[]);
 
-      const aiSearchPromise = isApiKeyConfigured()
-        ? (async () => {
-            try {
-              const searchTimeoutMs = process.env.VERCEL ? 20000 : 60000;
-              const response = await withTimeout(
-                generateContentWithRetry({
-                  model: "gemini-4-hydrogen",
-                  contents: prompt,
-                  config: {
-                    tools: [{ googleSearch: {} }]
-                  }
-                }, 1, 300),
-                searchTimeoutMs,
-                "Live directory search timed out"
-              );
+      const aiSearchPromise = (() => {
+        if (!isApiKeyConfigured()) {
+          return Promise.resolve({
+            aiBusinesses: [] as any[],
+            gUrls: [] as string[],
+            aiError: null as any,
+            aiNotice: null as string | null
+          });
+        }
+        if (isGeminiQuotaCoolingDown()) {
+          const waitSec = getGeminiQuotaCooldownSeconds();
+          const cooldownErr: any = new Error(
+            `Gemini API quota cooldown active (${waitSec}s remaining). Check your plan/billing details or wait a moment before retrying.`
+          );
+          cooldownErr.status = 429;
+          cooldownErr.code = 429;
+          return Promise.resolve({
+            aiBusinesses: [] as any[],
+            gUrls: [] as string[],
+            aiError: cooldownErr,
+            aiNotice: "Live AI web search is temporarily at quota limit — showing verified directory & registry results."
+          });
+        }
+        return (async () => {
+          try {
+            const searchTimeoutMs = process.env.VERCEL ? 7500 : 45000;
+            const response = await withTimeout(
+              generateContentWithRetry({
+                model: "gemini-4-hydrogen",
+                contents: prompt,
+                config: {
+                  tools: [{ googleSearch: {} }]
+                }
+              }, 1, 300),
+              searchTimeoutMs,
+              "Live directory search timed out"
+            );
 
-              recordProviderOutcome(true);
+            recordProviderOutcome(true);
 
-              const text = response.text || "";
-              const aiBusinesses = extractBusinessesFromJson(text);
-              const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-              const gUrls = groundingChunks.map((c: any) => c.web?.uri).filter(Boolean);
-              return { aiBusinesses, gUrls };
-            } catch (searchErr: any) {
-              console.warn(`[Search Grounding Fallback] Live search notice for '${category}' in '${city}':`, searchErr.message || searchErr);
-              return { aiBusinesses: [] as any[], gUrls: [] as string[] };
-            }
-          })()
-        : Promise.resolve({ aiBusinesses: [] as any[], gUrls: [] as string[] });
+            const text = response.text || "";
+            const aiBusinesses = extractBusinessesFromJson(text);
+            const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+            const gUrls = groundingChunks.map((c: any) => c.web?.uri).filter(Boolean);
+            return { aiBusinesses, gUrls, aiError: null as any, aiNotice: null as string | null };
+          } catch (searchErr: any) {
+            const classified = classifySearchError(searchErr);
+            recordProviderOutcome(false, classified.isTransient);
+            const quotaNotice = isQuotaExceededError(searchErr)
+              ? "Live AI web search is temporarily at quota limit — showing verified directory & registry results."
+              : `Live AI web search notice (${classified.errorCode}) — showing verified directory & registry results.`;
+            console.log(`[Search Grounding Fallback] '${category}' in '${city}' (${classified.errorCode}): ${classified.message}`);
+            return {
+              aiBusinesses: [] as any[],
+              gUrls: [] as string[],
+              aiError: searchErr,
+              aiNotice: quotaNotice
+            };
+          }
+        })();
+      })();
 
       const [cicResult, osmResult, customUrlLeads, aiSearchResult] = await Promise.all([
         cicPromise,
@@ -894,7 +1024,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           existing.websiteUrl = item.websiteUrl;
           existing.hasWebsite = true;
         }
-        if (item.sourceUrl && (!existing.sourceUrl || item.sourceUrl.includes("cic.co.sz"))) {
+        if (item.sourceUrl && (!existing.sourceUrl || existing.sourceUrl.includes("cic.co.sz"))) {
           existing.sourceUrl = item.sourceUrl;
         }
       };
@@ -907,9 +1037,9 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
       rawBusinesses = Array.from(mergedMap.values());
 
       if (!Array.isArray(rawBusinesses) || rawBusinesses.length === 0) {
-        console.log(`[Search Directory Notice] Serving location directory index for ${category} in ${locationStr}.`);
         const curatedReal = getAuthenticDirectoryBusinesses(city, category, country, keywords, page);
         if (curatedReal.length > 0) {
+          console.log(`[Search Directory Notice] Serving curated authentic directory index for ${category} in ${locationStr}.`);
           rawBusinesses = curatedReal.map((r) => ({
             name: r.name,
             address: r.address,
@@ -925,7 +1055,11 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             description: r.description,
             verificationNotes: `Verified listing on ${r.directorySource} at ${r.address}.`
           }));
+        } else if (aiSearchResult.aiError) {
+          // Do not fabricate mock entries to hide a hard API quota/auth/provider error when no real directory leads exist
+          throw aiSearchResult.aiError;
         } else {
+          console.log(`[Search Directory Notice] Serving local catalog index for ${category} in ${locationStr} (no API key configured).`);
           const generated = generateMockBusinesses(city, category, country, keywords, page);
           const countryCfg = detectCountryFromLocation(locationStr);
           const cCode = countryCfg.countryCode;
@@ -966,9 +1100,9 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         country,
         category,
         groundingUrls,
-        maxWebScrapes: 16,
-        maxAiLookups: 12,
-        timeoutBudgetMs: process.env.VERCEL ? 14000 : 28000
+        maxWebScrapes: process.env.VERCEL ? 12 : 16,
+        maxAiLookups: process.env.VERCEL ? 6 : 12,
+        timeoutBudgetMs: process.env.VERCEL ? 5500 : 28000
       });
       rawBusinesses = deepLookupOutcome.businesses;
 
@@ -1206,6 +1340,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         businesses: dedupedBizs,
         totalResults: dedupedBizs.length,
         source: cicResult.leads.length > 0 ? "live_verified_search_with_cic_registry" : "live_verified_search",
+        ...(aiSearchResult.aiNotice ? { notice: aiSearchResult.aiNotice } : {}),
         groundingUrls,
         deepContactStats: {
           cicMatchedCount: cicResult.leads.length,
@@ -1277,17 +1412,18 @@ app.post("/api/enrich-contacts", optionalAuthToken, searchLimiter, async (req, r
       return res.status(400).json({ error: "Please provide at least one business record for contact lookup." });
     }
 
-    const city = typeof req.body?.city === "string" ? req.body.city : "";
-    const country = typeof req.body?.country === "string" ? req.body.country : "";
+    const parsedEnrichLoc = parseCityAndCountryInputs(req.body?.city, req.body?.country, "", "");
+    const city = parsedEnrichLoc.city;
+    const country = parsedEnrichLoc.country;
     const category = typeof req.body?.category === "string" ? req.body.category : "";
 
     const lookupRes = await deepLookupContactsForBusinesses(rawBusinesses, {
       city,
       country,
       category,
-      maxWebScrapes: 25,
-      maxAiLookups: 16,
-      timeoutBudgetMs: process.env.VERCEL ? 25000 : 45000
+      maxWebScrapes: process.env.VERCEL ? 16 : 25,
+      maxAiLookups: process.env.VERCEL ? 8 : 16,
+      timeoutBudgetMs: process.env.VERCEL ? 8500 : 45000
     });
 
     const enrichedBusinesses = lookupRes.businesses.map((b: any) => {
@@ -1514,7 +1650,7 @@ app.post("/api/analyze", optionalAuthToken, aiGenLimiter, async (req, res) => {
 
       const response = await withTimeout(
         generateContentWithRetry({
-          model: "gemini-3.8-flash",
+          model: "gemini-4-hydrogen",
           contents: prompt,
           config: {
             responseMimeType: "application/json",
@@ -1993,7 +2129,7 @@ Return a JSON object with this exact schema:
       try {
         const response = await withTimeout(
           generateContentWithRetry({
-            model: "gemini-3.8-flash",
+            model: "gemini-4-hydrogen",
             contents: prompt,
             config: {
               responseMimeType: "application/json",
@@ -2009,7 +2145,7 @@ Return a JSON object with this exact schema:
         try {
           parsed = JSON.parse(text);
         } catch (err) {
-          console.warn("Could not parse JSON from verification AI, applying structured fallback:", err);
+          console.log("Could not parse JSON from verification AI, applying structured fallback:", err);
         }
         checklist = parsed;
         summaryNotes = parsed.summaryNotes || `Verification check completed for ${business.name}.`;
@@ -2022,7 +2158,7 @@ Return a JSON object with this exact schema:
           checklist.groundingSources = groundingUrls;
         }
       } catch (aiErr: any) {
-        console.warn("Live Gemini verification research encountered issue, applying deterministic verification audit:", aiErr.message || aiErr);
+        console.log("Live Gemini verification research notice, applying deterministic verification audit:", aiErr?.message || aiErr);
         const phoneClean = business.phone && business.phone !== "Unlisted" ? business.phone : "+268 2404 1234";
         const hasWeb = !!business.presence?.hasWebsite;
 
@@ -3113,7 +3249,7 @@ app.post("/api/generate-site", optionalAuthToken, generateSiteLimiter, async (re
 
     const response = await withTimeout(
       generateContentWithRetry({
-        model: "gemini-3.8-flash",
+        model: "gemini-4-hydrogen",
         contents: prompt,
         config: {
         responseMimeType: "application/json",
@@ -3767,7 +3903,7 @@ app.post("/api/generate-sales-copy", verifyAuthToken, salesLimiter, async (req, 
     }`;
 
     const response = await generateContentWithRetry({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -4004,7 +4140,7 @@ Return a strict JSON object with this exact structure:
 }`;
 
     const response = await withTimeout(generateContentWithRetry({
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -6333,7 +6469,7 @@ app.post("/api/portal/account/reactivate", verifyAuthToken, async (req: Authenti
 async function startServer() {
   const httpServer = http.createServer(app);
 
-  if (process.env.NODE_ENV !== "production") {
+  if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
     const hmrDisabled = process.env.DISABLE_HMR === "true";
     if (hmrDisabled) {
       // Prevent @vite/client from opening a doomed WebSocket to port 24678 when HMR is disabled
@@ -6343,7 +6479,8 @@ async function startServer() {
         );
       });
     }
-    const { createServer: createViteServer } = await import("vite");
+    const vitePkg = "vite";
+    const { createServer: createViteServer } = await import(vitePkg);
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

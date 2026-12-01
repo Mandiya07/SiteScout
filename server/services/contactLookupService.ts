@@ -1,5 +1,10 @@
 import { safeFetchUrl } from "../ssrfGuard";
-import { generateContentWithRetry, isApiKeyConfigured } from "./geminiService";
+import {
+  generateContentWithRetry,
+  isApiKeyConfigured,
+  isGeminiQuotaCoolingDown,
+  isQuotaExceededError
+} from "./geminiService";
 import {
   sanitizeAuthenticEmail,
   validateAndFormatPhone,
@@ -169,7 +174,7 @@ export async function getCicDirectoryRecords(): Promise<CicContractorRaw[]> {
       });
 
       if (!fetchRes.ok || !fetchRes.html) {
-        console.warn(`[CIC Directory] Fetch failed with status ${fetchRes.status}: ${fetchRes.error || ""}`);
+        console.log(`[CIC Directory] Fetch status ${fetchRes.status}: ${fetchRes.error || "unavailable"}`);
         return cicDirectoryCache?.records || [];
       }
 
@@ -185,7 +190,7 @@ export async function getCicDirectoryRecords(): Promise<CicContractorRaw[]> {
       console.log(`[CIC Directory] Loaded ${parsed.length} live contractor records from cic.co.sz`);
       return parsed;
     } catch (err: any) {
-      console.warn("[CIC Directory] Unable to load live CIC directory JSON:", err?.message || err);
+      console.log("[CIC Directory] Live directory JSON notice:", err?.message || err);
       return cicDirectoryCache?.records || [];
     } finally {
       cicFetchInFlight = null;
@@ -811,8 +816,16 @@ export async function fetchDirectoryUrlLeads(
   }
 }
 
+const OSM_REQUEST_HEADERS = {
+  "User-Agent": "SiteScoutAI/1.0 (+https://sitescout.ai)",
+  Accept: "application/json,text/html;q=0.9"
+};
+
 interface OsmBboxCacheEntry {
+  lat: number;
+  lon: number;
   bbox: [number, number, number, number]; // [south, west, north, east]
+  countryCode?: string;
   displayName: string;
   expiresAt: number;
 }
@@ -820,6 +833,46 @@ const osmGeocodeCache = new Map<string, OsmBboxCacheEntry>();
 const osmResultsCache = new Map<string, { leads: any[]; expiresAt: number }>();
 const OSM_GEOCODE_TTL_MS = 60 * 60 * 1000;
 const OSM_RESULTS_TTL_MS = 15 * 60 * 1000;
+
+function getOsmSearchTermsForCategory(category: string = ""): string[] {
+  const cat = category.toLowerCase();
+  if (cat.includes("restaurant") || cat.includes("diner") || cat.includes("bakery") || cat.includes("cafe")) {
+    return ["restaurant", "cafe"];
+  }
+  if (cat.includes("cater")) return ["catering", "restaurant"];
+  if (cat.includes("salon") || cat.includes("spa") || cat.includes("barber")) return ["hair salon", "beauty salon"];
+  if (cat.includes("car dealer") || cat.includes("auto sales")) return ["car dealership", "car dealer"];
+  if (cat.includes("mechanic") || cat.includes("auto repair")) return ["auto repair", "car repair"];
+  if (cat.includes("lawyer") || cat.includes("legal") || cat.includes("attorney")) return ["law firm", "lawyer"];
+  if (cat.includes("accountant") || cat.includes("tax") || cat.includes("audit")) return ["accountant", "accounting"];
+  if (cat.includes("real estate") || cat.includes("property")) return ["real estate", "estate agent"];
+  if (cat.includes("medical") || cat.includes("clinic") || cat.includes("dental") || cat.includes("doctor")) {
+    return ["medical clinic", "dental clinic"];
+  }
+  if (cat.includes("school") || cat.includes("academ") || cat.includes("education")) return ["school", "academy"];
+  if (cat.includes("tour") || cat.includes("travel") || cat.includes("hotel") || cat.includes("safari")) {
+    return ["travel agency", "tour operator"];
+  }
+  if (cat.includes("retail") || cat.includes("boutique")) return ["boutique", "shop"];
+  if (cat.includes("funeral")) return ["funeral", "funeral parlour"];
+  if (cat.includes("security")) return ["security", "security services"];
+  if (cat.includes("clean") || cat.includes("janitor")) return ["cleaning service", "laundry"];
+  if (cat.includes("graphic") || cat.includes("brand")) return ["graphic design", "design studio"];
+  if (cat.includes("photo")) return ["photographer", "photo studio"];
+  if (cat.includes("print")) return ["print shop", "printing"];
+  if (cat.includes("sign")) return ["signage", "sign shop"];
+  if (cat.includes("social media") || cat.includes("market")) return ["marketing agency", "advertising agency"];
+  if (cat.includes("it ") || cat.includes("tech") || cat.includes("computer") || cat.includes("msp")) {
+    return ["IT services", "computer"];
+  }
+  if (cat.includes("event") || cat.includes("wedding")) return ["event planner", "events venue"];
+  if (cat.includes("agricult") || cat.includes("farm")) return ["agriculture", "farm supply"];
+  if (cat.includes("transport") || cat.includes("logistic") || cat.includes("courier")) return ["logistics", "transport"];
+  if (cat.includes("construct") || cat.includes("plumb") || cat.includes("electric") || cat.includes("build") || cat.includes("civil")) {
+    return ["construction", "contractor"];
+  }
+  return [category.split("&")[0]?.trim() || "business"];
+}
 
 function getOverpassTagQueriesForCategory(category: string = ""): string[] {
   const cat = category.toLowerCase();
@@ -901,9 +954,77 @@ function getOverpassTagQueriesForCategory(category: string = ""): string[] {
   return ['["office"]["name"]', '["shop"]["name"]'];
 }
 
+async function resolveLocationCoordinates(city: string, country: string): Promise<OsmBboxCacheEntry | null> {
+  const locationQuery = [city, country].filter(Boolean).join(", ");
+  if (!locationQuery) return null;
+
+  const cached = osmGeocodeCache.get(locationQuery.toLowerCase());
+  if (cached && Date.now() < cached.expiresAt) return cached;
+
+  const cityOnly = (city || country || "").split(",")[0]?.trim() || locationQuery;
+
+  const nomPromise = safeFetchUrl(
+    `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=1&q=${encodeURIComponent(locationQuery)}`,
+    { maxRedirects: 2, timeoutMs: 2800, maxResponseBodyBytes: 128 * 1024, headers: OSM_REQUEST_HEADERS }
+  ).then((res) => {
+    if (!res.ok || !res.html) return null;
+    const parsed = JSON.parse(res.html);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const item = parsed[0];
+    const lat = parseFloat(item.lat);
+    const lon = parseFloat(item.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    const bb = Array.isArray(item.boundingbox) ? item.boundingbox.map(Number) : [lat - 0.08, lat + 0.08, lon - 0.08, lon + 0.08];
+    let [south, north, west, east] = bb;
+    if (north - south > 0.24) { south = lat - 0.12; north = lat + 0.12; }
+    if (east - west > 0.24) { west = lon - 0.12; east = lon + 0.12; }
+    return {
+      lat,
+      lon,
+      bbox: [south, west, north, east] as [number, number, number, number],
+      countryCode: item.address?.country_code ? String(item.address.country_code).toUpperCase() : undefined,
+      displayName: item.display_name || locationQuery,
+      expiresAt: Date.now() + OSM_GEOCODE_TTL_MS
+    };
+  }).catch(() => null);
+
+  const openMeteoPromise = safeFetchUrl(
+    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cityOnly)}&count=5&format=json`,
+    { maxRedirects: 2, timeoutMs: 2200, maxResponseBodyBytes: 64 * 1024, headers: OSM_REQUEST_HEADERS }
+  ).then((res) => {
+    if (!res.ok || !res.html) return null;
+    const parsed = JSON.parse(res.html);
+    const results: any[] = Array.isArray(parsed?.results) ? parsed.results : [];
+    if (results.length === 0) return null;
+    const countryLower = country.toLowerCase();
+    const match = countryLower
+      ? results.find((r) => String(r.country || "").toLowerCase().includes(countryLower) || String(r.country_code || "").toLowerCase() === countryLower) || results[0]
+      : results[0];
+    const lat = Number(match.latitude);
+    const lon = Number(match.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    return {
+      lat,
+      lon,
+      bbox: [lat - 0.1, lon - 0.1, lat + 0.1, lon + 0.1] as [number, number, number, number],
+      countryCode: match.country_code ? String(match.country_code).toUpperCase() : undefined,
+      displayName: [match.name, match.admin1, match.country].filter(Boolean).join(", "),
+      expiresAt: Date.now() + OSM_GEOCODE_TTL_MS
+    };
+  }).catch(() => null);
+
+  const [nomGeo, omGeo] = await Promise.all([nomPromise, openMeteoPromise]);
+  const resolved = nomGeo || omGeo;
+  if (resolved) {
+    osmGeocodeCache.set(locationQuery.toLowerCase(), resolved);
+  }
+  return resolved;
+}
+
 /**
- * Queries OpenStreetMap Nominatim + Overpass API globally for real businesses across
- * ALL categories and ALL locations worldwide, capturing published contact:email, contact:phone, and websites.
+ * Queries OpenStreetMap Nominatim POI search (with extratags), Photon Komoot POI search,
+ * and Overpass API mirrors in parallel globally across ALL 27 categories and ALL locations,
+ * capturing published emails, phones, addresses, and official websites.
  */
 export async function fetchGlobalOsmBusinesses(params: {
   category?: string;
@@ -923,7 +1044,8 @@ export async function fetchGlobalOsmBusinesses(params: {
 
   if (!locationQuery) return { leads: [], totalMatched: 0 };
 
-  const cacheKey = `${category.toLowerCase()}|${city.toLowerCase()}|${country.toLowerCase()}`;
+  const cleanKeywords = keywords && !/^https?:\/\//i.test(keywords) ? keywords.trim() : "";
+  const cacheKey = `${category.toLowerCase()}|${city.toLowerCase()}|${country.toLowerCase()}|${cleanKeywords.toLowerCase()}`;
   const cachedRes = osmResultsCache.get(cacheKey);
   if (cachedRes && Date.now() < cachedRes.expiresAt) {
     const start = (page - 1) * pageSize;
@@ -931,96 +1053,55 @@ export async function fetchGlobalOsmBusinesses(params: {
   }
 
   try {
-    let geo = osmGeocodeCache.get(locationQuery.toLowerCase());
-    if (!geo || Date.now() >= geo.expiresAt) {
-      const nomUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&q=${encodeURIComponent(locationQuery)}`;
-      const nomRes = await safeFetchUrl(nomUrl, { maxRedirects: 2, timeoutMs: 5500, maxResponseBodyBytes: 256 * 1024 });
-      if (!nomRes.ok || !nomRes.html) return { leads: [], totalMatched: 0 };
-      const parsed = JSON.parse(nomRes.html);
-      if (!Array.isArray(parsed) || parsed.length === 0 || !Array.isArray(parsed[0].boundingbox)) {
-        return { leads: [], totalMatched: 0 };
-      }
-      const [sStr, nStr, wStr, eStr] = parsed[0].boundingbox;
-      let south = parseFloat(sStr);
-      let north = parseFloat(nStr);
-      let west = parseFloat(wStr);
-      let east = parseFloat(eStr);
-      // Clamp oversized bounding boxes (e.g. giant metros/countries) to ~0.35 deg around center for fast Overpass response
-      const cLat = (south + north) / 2;
-      const cLon = (west + east) / 2;
-      if (north - south > 0.35) { south = cLat - 0.175; north = cLat + 0.175; }
-      if (east - west > 0.35) { west = cLon - 0.175; east = cLon + 0.175; }
-      geo = {
-        bbox: [south, west, north, east],
-        displayName: parsed[0].display_name || locationQuery,
-        expiresAt: Date.now() + OSM_GEOCODE_TTL_MS
-      };
-      osmGeocodeCache.set(locationQuery.toLowerCase(), geo);
-    }
-
-    const [south, west, north, east] = geo.bbox;
-    const bboxStr = `${south.toFixed(4)},${west.toFixed(4)},${north.toFixed(4)},${east.toFixed(4)}`;
-    const tagSelectors = getOverpassTagQueriesForCategory(category);
-    const unions = tagSelectors
-      .map((sel) => `  node${sel}(${bboxStr});\n  way${sel}(${bboxStr});`)
-      .join("\n");
-    const overpassQl = `[out:json][timeout:6];(\n${unions}\n);out center 40;`;
-    const overpassUrl = `https://overpass-api.de/api/interpreter?data=${encodeURIComponent(overpassQl)}`;
-
-    const ovRes = await safeFetchUrl(overpassUrl, {
-      maxRedirects: 2,
-      timeoutMs: 6500,
-      maxResponseBodyBytes: 2 * 1024 * 1024
-    });
-    if (!ovRes.ok || !ovRes.html) return { leads: [], totalMatched: 0 };
-
-    const ovJson = JSON.parse(ovRes.html);
-    const elements: any[] = Array.isArray(ovJson?.elements) ? ovJson.elements : [];
-    const cleanKeywords = keywords && !/^https?:\/\//i.test(keywords) ? keywords.toLowerCase() : "";
+    const geo = await resolveLocationCoordinates(city, country);
+    const searchTerms = getOsmSearchTermsForCategory(category);
+    const primaryTerm = cleanKeywords || searchTerms[0];
+    const secondaryTerm = searchTerms[1] || "";
 
     const formatted: Array<{ lead: any; score: number }> = [];
     const seenKeys = new Set<string>();
+    const cityLower = city.split(",")[0]?.trim().toLowerCase() || "";
+    const countryLower = country.toLowerCase();
 
-    for (const el of elements) {
-      const tags = el?.tags || {};
-      const name = (tags.name || "").trim();
-      if (!name) continue;
+    const pushOsmLead = (candidate: {
+      name: string;
+      address: string;
+      rawEmail?: string;
+      rawPhone?: string;
+      rawWebsite?: string;
+      sourceUrl: string;
+      osmRef: string;
+      hasSocial?: boolean;
+      description?: string;
+    }) => {
+      const name = (candidate.name || "").trim();
+      if (!name || name.length < 3) return;
+      // Ignore pure city/neighborhood hits or generic single-word labels
+      if (cityLower && name.toLowerCase() === cityLower) return;
+      if (/^(clinic|hospital|school|restaurant|cafe|shop|store|office|bank|pharmacy)$/i.test(name)) return;
+
       const key = normalizeCompanyKey(name) || name.toLowerCase();
-      if (seenKeys.has(key)) continue;
+      if (seenKeys.has(key)) return;
       seenKeys.add(key);
 
-      const addrParts = [
-        [tags["addr:housenumber"], tags["addr:street"]].filter(Boolean).join(" "),
-        tags["addr:suburb"] || tags["addr:neighbourhood"],
-        tags["addr:city"] || tags["addr:town"] || city,
-        country
-      ].filter(Boolean);
-      const address = addrParts.length > 0 ? addrParts.join(", ") : locationQuery;
-
-      const rawEmail = tags.email || tags["contact:email"] || "";
-      const email = sanitizeAuthenticEmail(rawEmail, name) || null;
-
-      const rawPhone = tags.phone || tags["contact:phone"] || tags["contact:mobile"] || tags.mobile || "";
+      const address = (candidate.address || locationQuery).trim();
+      const email = sanitizeAuthenticEmail(candidate.rawEmail || "", name) || null;
+      const rawPhone = candidate.rawPhone || "";
       const allPhones = extractAllFormattedPhones(rawPhone, `${address} ${locationQuery}`);
       const primaryPhone =
         allPhones[0] ||
         validateAndFormatPhone(rawPhone, `${address} ${locationQuery}`).formattedPhone ||
         "Unlisted";
 
-      const rawWebsite = tags.website || tags["contact:website"] || tags.url || "";
-      const websiteUrl = /^https?:\/\//i.test(rawWebsite) ? rawWebsite.trim() : null;
-      const hasSocial = Boolean(tags["contact:facebook"] || tags["contact:instagram"] || tags.facebook);
+      const rawWeb = (candidate.rawWebsite || "").trim();
+      const websiteUrl = /^https?:\/\//i.test(rawWeb)
+        ? rawWeb
+        : (/^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(rawWeb) ? `https://${rawWeb}` : null);
 
-      if (cleanKeywords) {
-        const hay = `${name} ${address} ${tags.cuisine || ""} ${tags.description || ""} ${tags.shop || ""} ${tags.office || ""} ${tags.amenity || ""}`.toLowerCase();
-        if (!hay.includes(cleanKeywords)) continue;
-      }
-
-      const sourceUrl = `https://www.openstreetmap.org/${el.type || "node"}/${el.id}`;
       let contactScore = 0;
-      if (email) contactScore += 40;
-      if (primaryPhone !== "Unlisted") contactScore += 20;
-      if (websiteUrl) contactScore += 10;
+      if (email) contactScore += 45;
+      if (primaryPhone !== "Unlisted") contactScore += 25;
+      if (websiteUrl) contactScore += 15;
 
       formatted.push({
         score: contactScore,
@@ -1032,16 +1113,188 @@ export async function fetchGlobalOsmBusinesses(params: {
           alternatePhones: allPhones.slice(1),
           email,
           websiteUrl,
-          sourceUrl,
+          sourceUrl: candidate.sourceUrl,
           directorySource: "OpenStreetMap Global Business Registry",
-          sourceId: `osm_${el.type || "node"}_${el.id}`,
+          sourceId: candidate.osmRef,
           rating: 0,
           reviewsCount: 0,
           hasWebsite: Boolean(websiteUrl),
-          hasSocial,
-          description: tags.description || `${name} (${category}) in ${address}.`,
-          verificationNotes: `Verified OpenStreetMap geographic business record (${el.type}/${el.id}).`
+          hasSocial: Boolean(candidate.hasSocial),
+          description: candidate.description || `${name} (${category}) in ${address}.`,
+          verificationNotes: `Verified OpenStreetMap geographic business record (${candidate.osmRef}).`
         }
+      });
+    };
+
+    // Query A: Nominatim Direct POI Search with extratags=1 (fast, reliable globally with compliant UA)
+    const runNominatimPoiQuery = async (term: string) => {
+      const viewboxParam = geo
+        ? `&viewbox=${geo.bbox[1].toFixed(4)},${geo.bbox[2].toFixed(4)},${geo.bbox[3].toFixed(4)},${geo.bbox[0].toFixed(4)}`
+        : "";
+      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&extratags=1&addressdetails=1&limit=25${viewboxParam}&q=${encodeURIComponent(`${term} ${locationQuery}`)}`;
+      const res = await safeFetchUrl(url, {
+        maxRedirects: 2,
+        timeoutMs: 3200,
+        maxResponseBodyBytes: 512 * 1024,
+        headers: OSM_REQUEST_HEADERS
+      });
+      if (!res.ok || !res.html) return [];
+      const rows = JSON.parse(res.html);
+      return Array.isArray(rows) ? rows : [];
+    };
+
+    // Query B: Photon Komoot OSM Search with lat/lon bias
+    const runPhotonPoiQuery = async (term: string) => {
+      const bias = geo ? `&lat=${geo.lat.toFixed(4)}&lon=${geo.lon.toFixed(4)}` : "";
+      const qStr = geo ? term : `${term} ${locationQuery}`;
+      const url = `https://photon.komoot.io/api/?limit=25${bias}&q=${encodeURIComponent(qStr)}`;
+      const res = await safeFetchUrl(url, {
+        maxRedirects: 2,
+        timeoutMs: 3200,
+        maxResponseBodyBytes: 512 * 1024,
+        headers: OSM_REQUEST_HEADERS
+      });
+      if (!res.ok || !res.html) return [];
+      const json = JSON.parse(res.html);
+      return Array.isArray(json?.features) ? json.features : [];
+    };
+
+    // Query C: Fast Overpass Mirror Race (best-effort extra tag richness, capped at 3.2s so busy mirrors never stall Vercel)
+    const runOverpassMirrorRace = async () => {
+      if (!geo) return [];
+      const [south, west, north, east] = geo.bbox;
+      const bboxStr = `${south.toFixed(4)},${west.toFixed(4)},${north.toFixed(4)},${east.toFixed(4)}`;
+      const tagSelectors = getOverpassTagQueriesForCategory(category);
+      const unions = tagSelectors
+        .slice(0, 2)
+        .map((sel) => `  node${sel}(${bboxStr});\n  way${sel}(${bboxStr});`)
+        .join("\n");
+      const overpassQl = `[out:json][timeout:3];(\n${unions}\n);out center 30;`;
+      const mirrors = [
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://lz4.overpass-api.de/api/interpreter"
+      ];
+
+      try {
+        return await Promise.any(
+          mirrors.map(async (base) => {
+            const url = `${base}?data=${encodeURIComponent(overpassQl)}`;
+            const ovRes = await safeFetchUrl(url, {
+              maxRedirects: 2,
+              timeoutMs: 3200,
+              maxResponseBodyBytes: 1024 * 1024,
+              headers: OSM_REQUEST_HEADERS
+            });
+            if (!ovRes.ok || !ovRes.html) throw new Error(`Overpass ${ovRes.status}`);
+            const parsed = JSON.parse(ovRes.html);
+            if (!Array.isArray(parsed?.elements)) throw new Error("Overpass invalid payload");
+            return parsed.elements as any[];
+          })
+        );
+      } catch {
+        return [];
+      }
+    };
+
+    const [nomPrimary, nomSecondary, photonHits, overpassElements] = await Promise.all([
+      runNominatimPoiQuery(primaryTerm).catch(() => []),
+      secondaryTerm && !cleanKeywords ? runNominatimPoiQuery(secondaryTerm).catch(() => []) : Promise.resolve([]),
+      runPhotonPoiQuery(primaryTerm).catch(() => []),
+      runOverpassMirrorRace().catch(() => [])
+    ]);
+
+    // 1. Ingest Overpass elements (richest contact tags when mirrors respond)
+    for (const el of overpassElements) {
+      const tags = el?.tags || {};
+      const name = (tags.name || "").trim();
+      if (!name) continue;
+      const addrParts = [
+        [tags["addr:housenumber"], tags["addr:street"]].filter(Boolean).join(" "),
+        tags["addr:suburb"] || tags["addr:neighbourhood"],
+        tags["addr:city"] || tags["addr:town"] || city,
+        country
+      ].filter(Boolean);
+      const address = addrParts.length > 0 ? addrParts.join(", ") : locationQuery;
+      if (cleanKeywords) {
+        const hay = `${name} ${address} ${tags.cuisine || ""} ${tags.description || ""} ${tags.shop || ""} ${tags.office || ""} ${tags.amenity || ""}`.toLowerCase();
+        if (!hay.includes(cleanKeywords.toLowerCase())) continue;
+      }
+      pushOsmLead({
+        name,
+        address,
+        rawEmail: tags.email || tags["contact:email"] || "",
+        rawPhone: tags.phone || tags["contact:phone"] || tags["contact:mobile"] || tags.mobile || "",
+        rawWebsite: tags.website || tags["contact:website"] || tags.url || "",
+        sourceUrl: `https://www.openstreetmap.org/${el.type || "node"}/${el.id}`,
+        osmRef: `osm_${el.type || "node"}_${el.id}`,
+        hasSocial: Boolean(tags["contact:facebook"] || tags["contact:instagram"] || tags.facebook),
+        description: tags.description
+      });
+    }
+
+    // 2. Ingest Nominatim POI search results (with extratags)
+    for (const item of [...nomPrimary, ...nomSecondary]) {
+      const name = (item?.name || "").trim();
+      if (!name) continue;
+      const addrObj = item?.address || {};
+      const itemLat = parseFloat(item?.lat);
+      const itemLon = parseFloat(item?.lon);
+      if (geo && Number.isFinite(itemLat) && Number.isFinite(itemLon)) {
+        if (Math.abs(itemLat - geo.lat) > 0.55 || Math.abs(itemLon - geo.lon) > 0.55) continue;
+      }
+      const tags = item?.extratags || {};
+      const addrParts = [
+        [addrObj.house_number, addrObj.road].filter(Boolean).join(" "),
+        addrObj.suburb || addrObj.neighbourhood,
+        addrObj.city || addrObj.town || addrObj.village || city,
+        addrObj.country || country
+      ].filter(Boolean);
+      const address = addrParts.length > 0 ? addrParts.join(", ") : (item.display_name || locationQuery);
+      pushOsmLead({
+        name,
+        address,
+        rawEmail: tags.email || tags["contact:email"] || "",
+        rawPhone: tags.phone || tags["contact:phone"] || tags["contact:mobile"] || tags.mobile || "",
+        rawWebsite: tags.website || tags["contact:website"] || tags.url || "",
+        sourceUrl: `https://www.openstreetmap.org/${item.osm_type || "node"}/${item.osm_id || item.place_id}`,
+        osmRef: `osm_${item.osm_type || "node"}_${item.osm_id || item.place_id}`,
+        hasSocial: Boolean(tags["contact:facebook"] || tags["contact:instagram"]),
+        description: `${name} (${item.type || category}) located at ${address}.`
+      });
+    }
+
+    // 3. Ingest Photon Komoot POI results (fast worldwide commercial POIs)
+    const ALLOWED_COMMERCIAL_KEYS = new Set(["amenity", "shop", "office", "craft", "tourism", "healthcare", "leisure"]);
+    for (const feat of photonHits) {
+      const props = feat?.properties || {};
+      const name = (props.name || "").trim();
+      if (!name) continue;
+      if (props.osm_key && !ALLOWED_COMMERCIAL_KEYS.has(String(props.osm_key).toLowerCase())) continue;
+
+      const coords = feat?.geometry?.coordinates; // [lon, lat]
+      if (geo && Array.isArray(coords) && coords.length === 2) {
+        const [pLon, pLat] = coords;
+        if (Math.abs(pLat - geo.lat) > 0.45 || Math.abs(pLon - geo.lon) > 0.45) continue;
+      } else if (countryLower && props.country && !String(props.country).toLowerCase().includes(countryLower)) {
+        continue;
+      }
+
+      const addrParts = [
+        [props.housenumber, props.street].filter(Boolean).join(" "),
+        props.district || props.locality,
+        props.city || props.county || city,
+        props.country || country
+      ].filter(Boolean);
+      const address = addrParts.length > 0 ? addrParts.join(", ") : locationQuery;
+      const osmTypeWord = props.osm_type === "W" ? "way" : props.osm_type === "R" ? "relation" : "node";
+
+      pushOsmLead({
+        name,
+        address,
+        sourceUrl: `https://www.openstreetmap.org/${osmTypeWord}/${props.osm_id || ""}`,
+        osmRef: `osm_${osmTypeWord}_${props.osm_id || normalizeCompanyKey(name)}`,
+        description: `${name} (${props.osm_value || category}) located in ${address}.`
       });
     }
 
@@ -1059,7 +1312,7 @@ export async function fetchGlobalOsmBusinesses(params: {
       totalMatched: orderedLeads.length
     };
   } catch (err: any) {
-    console.warn("[OSM Global Registry] Non-fatal lookup notice:", err?.message || err);
+    console.log("[OSM Global Registry] Non-fatal lookup notice:", err?.message || err);
     return { leads: [], totalMatched: 0 };
   }
 }
@@ -1312,14 +1565,60 @@ export async function deepLookupContactsForBusinesses(
     }
   }
 
+  // STEP 1B: Fast Nominatim Entity Lookup for leads missing websiteUrl + email/phone (enables Step 2 HTML scraping globally!)
+  const osmEntityTargets = working
+    .filter((b) => (!b.websiteUrl || b.websiteUrl === "null") && (!b.email || !b.phone || b.phone === "Unlisted"))
+    .slice(0, process.env.VERCEL ? 5 : 8);
+
+  if (osmEntityTargets.length > 0 && Date.now() - startTime < budgetMs - 2500) {
+    await runWithConcurrency(osmEntityTargets, 4, async (biz) => {
+      if (Date.now() - startTime > budgetMs - 2000) return;
+      const locHint = (biz.address || locationStr || "").split(",").slice(-2).join(",").trim();
+      const q = `${biz.name} ${locHint}`.trim();
+      try {
+        const nomRes = await safeFetchUrl(
+          `https://nominatim.openstreetmap.org/search?format=jsonv2&extratags=1&limit=2&q=${encodeURIComponent(q)}`,
+          { maxRedirects: 2, timeoutMs: 2400, maxResponseBodyBytes: 128 * 1024, headers: OSM_REQUEST_HEADERS }
+        );
+        if (!nomRes.ok || !nomRes.html) return;
+        const hits = JSON.parse(nomRes.html);
+        if (!Array.isArray(hits) || hits.length === 0) return;
+        const bizKey = normalizeCompanyKey(biz.name || "");
+        const bestHit = hits.find((h: any) => {
+          const hKey = normalizeCompanyKey(h?.name || "");
+          return bizKey.length >= 4 && hKey && (hKey.includes(bizKey) || bizKey.includes(hKey));
+        }) || hits[0];
+        const tags = bestHit?.extratags || {};
+        const hitWeb = tags.website || tags["contact:website"] || tags.url;
+        const hitEmail = tags.email || tags["contact:email"];
+        const hitPhone = tags.phone || tags["contact:phone"] || tags["contact:mobile"] || tags.mobile;
+        if (hitWeb || hitEmail || hitPhone) {
+          applyDiscoveredContact(biz, {
+            email: hitEmail || null,
+            phone: hitPhone || null,
+            websiteUrl: hitWeb && /^https?:\/\//i.test(hitWeb) ? hitWeb : null,
+            sourceUrl: `https://www.openstreetmap.org/${bestHit.osm_type || "node"}/${bestHit.osm_id || bestHit.place_id}`,
+            methodNote: "OpenStreetMap Entity Contact Lookup"
+          });
+        }
+      } catch {
+        // Non-fatal entity lookup
+      }
+    });
+  }
+
   // STEP 2: Direct SSRF-safe scraping of homepage + dynamically discovered navigation contact links + sourceUrl + matching groundingUrls
   const scrapeTargets = working
     .filter((b) => (!b.email || !b.phone || b.phone === "Unlisted") && (b.websiteUrl || b.sourceUrl || (options.groundingUrls && options.groundingUrls.length > 0)))
     .slice(0, maxWebScrapes);
 
-  if (scrapeTargets.length > 0 && Date.now() - startTime < budgetMs - 2000) {
-    await runWithConcurrency(scrapeTargets, 4, async (biz) => {
-      if (Date.now() - startTime > budgetMs - 1500) return;
+  const scrapeConcurrency = process.env.VERCEL ? 6 : 4;
+  const scrapeTimeoutMs = process.env.VERCEL ? 2600 : 4500;
+  const maxPagesPerTarget = process.env.VERCEL ? 3 : 5;
+
+  if (scrapeTargets.length > 0 && Date.now() - startTime < budgetMs - 1200) {
+    await runWithConcurrency(scrapeTargets, scrapeConcurrency, async (biz) => {
+      if (Date.now() - startTime > budgetMs - 800) return;
 
       const bizLocation = `${biz.address || ""} ${locationStr}`.trim();
       const rawWeb = biz.websiteUrl && biz.websiteUrl !== "null" ? biz.websiteUrl.trim() : "";
@@ -1335,7 +1634,11 @@ export async function deepLookupContactsForBusinesses(
       };
 
       if (rawWeb) enqueue(rawWeb);
-      if (biz.sourceUrl && !biz.sourceUrl.toLowerCase().includes("cic.co.sz/contractors")) {
+      if (
+        biz.sourceUrl &&
+        !biz.sourceUrl.toLowerCase().includes("cic.co.sz/contractors") &&
+        !biz.sourceUrl.toLowerCase().includes("openstreetmap.org/")
+      ) {
         enqueue(biz.sourceUrl);
       }
       if (options.groundingUrls && options.groundingUrls.length > 0) {
@@ -1357,9 +1660,9 @@ export async function deepLookupContactsForBusinesses(
       }
 
       let fetchedCount = 0;
-      while (queue.length > 0 && fetchedCount < 5) {
+      while (queue.length > 0 && fetchedCount < maxPagesPerTarget) {
         if (biz.email && biz.phone && biz.phone !== "Unlisted") break;
-        if (Date.now() - startTime > budgetMs - 1500) break;
+        if (Date.now() - startTime > budgetMs - 800) break;
 
         const targetUrl = queue.shift()!;
         visited.add(targetUrl.replace(/\/$/, ""));
@@ -1368,7 +1671,7 @@ export async function deepLookupContactsForBusinesses(
         fetchedCount++;
         const pageRes = await safeFetchUrl(targetUrl, {
           maxRedirects: 2,
-          timeoutMs: 4500,
+          timeoutMs: scrapeTimeoutMs,
           maxResponseBodyBytes: 1500000
         });
         if (!pageRes.ok || !pageRes.html) continue;
@@ -1408,6 +1711,7 @@ export async function deepLookupContactsForBusinesses(
   if (
     needsAiContactLookup.length > 0 &&
     isApiKeyConfigured() &&
+    !isGeminiQuotaCoolingDown() &&
     Date.now() - startTime < budgetMs - 3000
   ) {
     const chunkSize = 6;
@@ -1419,7 +1723,7 @@ export async function deepLookupContactsForBusinesses(
     const aiGroundingPool: string[] = [];
 
     await runWithConcurrency(chunks, 2, async (batch) => {
-      if (Date.now() - startTime > budgetMs - 2500) return;
+      if (Date.now() - startTime > budgetMs - 2500 || isGeminiQuotaCoolingDown()) return;
       try {
         const remainingMs = Math.max(3000, budgetMs - (Date.now() - startTime));
         const batchLoc = [options.city, options.country].filter(Boolean).join(", ") || batch[0]?.address || "Global";
@@ -1498,7 +1802,11 @@ Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
           });
         }
       } catch (aiErr: any) {
-        console.warn("[Deep Contact Lookup] Secondary AI batch search notice:", aiErr?.message || aiErr);
+        if (isQuotaExceededError(aiErr)) {
+          console.log("[Deep Contact Lookup] Secondary AI contact search skipped due to Gemini API quota cooldown.");
+          return;
+        }
+        console.log("[Deep Contact Lookup] Secondary AI batch search notice:", aiErr?.message || aiErr);
       }
     });
 

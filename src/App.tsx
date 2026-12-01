@@ -964,6 +964,8 @@ export default function App() {
     try {
       let data: any = null;
 
+      let primaryBlockedByAuthOrQuota = false;
+
       if (!isOffline) {
         // 1. Primary Attempt: /api/search
         try {
@@ -973,18 +975,30 @@ export default function App() {
             body: JSON.stringify(filters)
           });
 
-          if (response.ok) {
-            const contentType = response.headers.get("content-type");
-            if (contentType && contentType.includes("application/json")) {
-              data = await response.json();
+          const contentType = response.headers.get("content-type");
+          if (contentType && contentType.includes("application/json")) {
+            const parsed = await response.json();
+            if (response.ok) {
+              data = parsed;
+            } else if (
+              response.status === 429 ||
+              response.status === 401 ||
+              response.status === 403 ||
+              parsed?.errorCode === "RATE_LIMITED" ||
+              parsed?.errorCode === "AUTHENTICATION_ERROR"
+            ) {
+              primaryBlockedByAuthOrQuota = true;
+              console.log(`[TriggerSearch] Primary endpoint /api/search (${response.status}):`, parsed?.error || parsed?.errorCode);
             }
+          } else if (response.status === 429 || response.status === 401 || response.status === 403) {
+            primaryBlockedByAuthOrQuota = true;
           }
         } catch (primaryErr) {
-          console.warn("[TriggerSearch] Primary endpoint /api/search notice:", primaryErr);
+          console.log("[TriggerSearch] Primary endpoint /api/search notice:", primaryErr);
         }
 
-        // 2. Secondary Attempt: /api/discover-prospects (bypasses potential Vercel rewrite collision)
-        if (!data || !Array.isArray(data.businesses) || data.businesses.length === 0) {
+        // 2. Secondary Attempt: /api/discover-prospects (bypasses potential Vercel rewrite collision, skipped on 429/401/403)
+        if (!primaryBlockedByAuthOrQuota && (!data || !Array.isArray(data.businesses) || data.businesses.length === 0)) {
           try {
             const secondaryResponse = await authedFetch("/api/discover-prospects", {
               method: "POST",
@@ -1002,7 +1016,7 @@ export default function App() {
               }
             }
           } catch (secondaryErr) {
-            console.warn("[TriggerSearch] Secondary endpoint /api/discover-prospects notice:", secondaryErr);
+            console.log("[TriggerSearch] Secondary endpoint /api/discover-prospects notice:", secondaryErr);
           }
         }
       }
@@ -1046,7 +1060,7 @@ export default function App() {
 
       // Ingest and persist through canonical persistence service in background
       ingestAndPersistBusinesses(resolvedBizs, session?.uid).catch(err => {
-        console.warn("[Ingestion] Background persistence notice:", err);
+        console.log("[Ingestion] Background persistence notice:", err);
       });
 
       // Update the active search directory view
@@ -1078,7 +1092,7 @@ export default function App() {
         }
       }
     } catch (error) {
-      console.warn("Search API error:", error);
+      console.log("Search API notice:", error);
       const cachedSearch = readOfflineSearchCache(filters);
       // Absolute safety guarantee: ensure directory catalog is always rendered even on catastrophic network error
       const emergencyBizs = sortBusinessesEmailFirst(
@@ -1192,14 +1206,40 @@ export default function App() {
   };
 
   // Direct 1-Click Scan for 20 Businesses Without Websites
-  const handleScan20NoWebsite = async (city: string, category: string, count: number = 20) => {
+  const handleScan20NoWebsite = async (cityInput: string, category: string, count: number = 20) => {
     setLoading(true);
     try {
+      const trimmed = (cityInput || "").trim();
+      let parsedCity = trimmed || "Local Area";
+      let parsedCountry = "";
+      if (trimmed.includes(",")) {
+        const parts = trimmed.split(",").map(p => p.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+          const last = parts[parts.length - 1];
+          const lastLower = last.toLowerCase();
+          if (["tx", "ny", "ca", "fl", "il", "wa", "ga", "ma", "co", "az", "nc", "va", "pa", "oh", "mi"].includes(lastLower)) {
+            parsedCountry = "USA";
+            parsedCity = trimmed;
+          } else if (["uk", "u.k.", "united kingdom"].includes(lastLower)) {
+            parsedCountry = "United Kingdom";
+            parsedCity = parts.slice(0, -1).join(", ");
+          } else if (["usa", "us", "u.s.", "united states"].includes(lastLower)) {
+            parsedCountry = "USA";
+            parsedCity = parts.slice(0, -1).join(", ");
+          } else if (["sa", "rsa", "south africa"].includes(lastLower)) {
+            parsedCountry = "South Africa";
+            parsedCity = parts.slice(0, -1).join(", ");
+          } else {
+            parsedCountry = last;
+            parsedCity = parts.slice(0, -1).join(", ");
+          }
+        }
+      }
       await triggerSearch({
-        country: '',
-        city: city || 'Local Area',
+        country: parsedCountry,
+        city: parsedCity,
         town: '',
-        category: category || 'Contractors',
+        category: category || 'Construction',
         keywords: '',
         radius: '20',
         directorySource: 'National Business Directory / Yellow Pages'

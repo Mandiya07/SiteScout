@@ -289,9 +289,10 @@ export async function safeFetchUrl(
     maxRedirects?: number;
     timeoutMs?: number;
     maxResponseBodyBytes?: number;
+    headers?: Record<string, string>;
   } = {}
 ): Promise<SafeFetchResult> {
-  const { maxRedirects = 3, timeoutMs = 5000, maxResponseBodyBytes = 2 * 1024 * 1024 } = options;
+  const { maxRedirects = 3, timeoutMs = 5000, maxResponseBodyBytes = 2 * 1024 * 1024, headers: customHeaders = {} } = options;
 
   let currentUrl = initialUrl;
   let redirectCount = 0;
@@ -321,6 +322,7 @@ export async function safeFetchUrl(
           "User-Agent":
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          ...customHeaders,
         },
       });
 

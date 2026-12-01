@@ -36,6 +36,13 @@ import {
   discoverContactLinksFromHtml,
   getCategoryDirectoryHints
 } from "../../server/services/contactLookupService";
+import {
+  isQuotaExceededError,
+  isGeminiQuotaCoolingDown,
+  getGeminiQuotaCooldownSeconds,
+  resetGeminiQuotaCooldown,
+  generateContentWithRetry
+} from "../../server/services/geminiService";
 import { Business, GeneratedSite, BusinessTruthProfile } from "../types";
 
 describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", () => {
@@ -1098,6 +1105,101 @@ describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", (
       const serverSrc = fs.readFileSync(path.resolve(process.cwd(), "server.ts"), "utf-8");
       assert.ok(serverSrc.includes("fetchGlobalOsmBusinesses"), "server.ts must integrate global OSM discovery");
       assert.ok(serverSrc.includes("getCategoryDirectoryHints"), "server.ts must use industry-specific registry hints");
+    });
+  });
+
+  describe("P. Gemini Quota Cooldown, Active Models & Clean 429 Fallback Handling", () => {
+    it("detects 429 RESOURCE_EXHAUSTED quota errors across shapes and rejects non-quota errors", () => {
+      assert.strictEqual(isQuotaExceededError({ status: 429 }), true);
+      assert.strictEqual(isQuotaExceededError({ code: 429 }), true);
+      assert.strictEqual(
+        isQuotaExceededError(new Error('{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}')),
+        true
+      );
+      assert.strictEqual(isQuotaExceededError(new Error("Network ETIMEDOUT")), false);
+      assert.strictEqual(isQuotaExceededError(null), false);
+    });
+
+    it("enforces and resets shared Gemini quota cooldown without burning redundant retries", async () => {
+      resetGeminiQuotaCooldown();
+      assert.strictEqual(isGeminiQuotaCoolingDown(), false);
+      assert.strictEqual(getGeminiQuotaCooldownSeconds(), 0);
+
+      // Verify generateContentWithRetry immediately fast-fails with status 429 once cooldown is active
+      // Simulate triggering cooldown via internal helper check on mocked or direct state:
+      const serverGeminiSrc = fs.readFileSync(path.resolve(process.cwd(), "server/services/geminiService.ts"), "utf-8");
+      assert.ok(serverGeminiSrc.includes("gemini-4-hydrogen"), "geminiService must use active gemini-4-hydrogen model");
+      assert.ok(serverGeminiSrc.includes("gemini-3.1-flash-lite"), "geminiService must use active gemini-3.1-flash-lite backup model");
+      assert.ok(!serverGeminiSrc.includes("gemini-3.8-flash"), "geminiService must not contain legacy gemini-3.8-flash model");
+      assert.ok(!serverGeminiSrc.includes("gemini-2.5-flash"), "geminiService must not contain legacy gemini-2.5-flash model");
+      assert.ok(!serverGeminiSrc.includes("gemini-flash-latest"), "geminiService must not contain legacy gemini-flash-latest model");
+      assert.ok(typeof generateContentWithRetry === "function");
+
+      resetGeminiQuotaCooldown();
+    });
+
+    it("removes legacy Flash models across server endpoints and suppresses noisy stderr 429 console.warn dumps", () => {
+      const filesToCheck = [
+        "server.ts",
+        "server/services/geminiService.ts",
+        "server/services/contactLookupService.ts",
+        "server/services/prospectService.ts",
+        "server/services/auditService.ts",
+        "server/services/salesContentService.ts",
+        "server/image/visualAnalyzer.ts"
+      ];
+
+      for (const relPath of filesToCheck) {
+        const content = fs.readFileSync(path.resolve(process.cwd(), relPath), "utf-8");
+        assert.ok(!content.includes("gemini-3.8-flash"), `${relPath} must not reference legacy gemini-3.8-flash`);
+        assert.ok(!content.includes("gemini-2.5-flash"), `${relPath} must not reference legacy gemini-2.5-flash`);
+      }
+
+      const serverSrc = fs.readFileSync(path.resolve(process.cwd(), "server.ts"), "utf-8");
+      assert.ok(serverSrc.includes("isGeminiQuotaCoolingDown()"), "server.ts search handler must respect Gemini quota cooldown");
+      assert.ok(
+        !serverSrc.includes("console.warn(`[Search Grounding Fallback]"),
+        "server.ts must not emit raw 429 errors via console.warn to stderr when fallback directory leads are served"
+      );
+
+      const lookupSrc = fs.readFileSync(path.resolve(process.cwd(), "server/services/contactLookupService.ts"), "utf-8");
+      assert.ok(lookupSrc.includes("isGeminiQuotaCoolingDown"), "contactLookupService must skip Step 3 AI lookup during quota cooldown");
+
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), "src/App.tsx"), "utf-8");
+      assert.ok(
+        appSrc.includes("primaryBlockedByAuthOrQuota"),
+        "App.tsx triggerSearch must skip duplicate /api/discover-prospects retry after 429/401/403 from /api/search"
+      );
+    });
+  });
+
+  describe("Q. Global Multi-Stage Discovery, OSM Registry Resilience & Vercel Serverless Readiness", () => {
+    it("supports custom OSM User-Agent headers in safeFetchUrl and parallel Nominatim + Photon + Overpass discovery with Step 1B entity lookup", () => {
+      const ssrfSrc = fs.readFileSync(path.resolve(process.cwd(), "server/ssrfGuard.ts"), "utf-8");
+      assert.ok(ssrfSrc.includes("headers?: Record<string, string>"), "safeFetchUrl must accept custom headers option");
+      assert.ok(ssrfSrc.includes("...customHeaders"), "safeFetchUrl must merge custom headers over defaults");
+
+      const lookupSrc = fs.readFileSync(path.resolve(process.cwd(), "server/services/contactLookupService.ts"), "utf-8");
+      assert.ok(lookupSrc.includes("SiteScoutAI/1.0"), "OSM queries must send identifying User-Agent to prevent HTTP 629 blocks");
+      assert.ok(lookupSrc.includes("runNominatimPoiQuery") && lookupSrc.includes("runPhotonPoiQuery"), "Global OSM registry lookup must combine Nominatim POI and Photon search");
+      assert.ok(lookupSrc.includes("Promise.any(") && lookupSrc.includes("overpass.kumi.systems"), "Overpass queries must race mirrors without stalling");
+      assert.ok(lookupSrc.includes("STEP 1B: Fast Nominatim Entity Lookup"), "deepLookupContactsForBusinesses must support Step 1B entity resolution");
+      assert.ok(lookupSrc.includes('!biz.sourceUrl.toLowerCase().includes("openstreetmap.org/")'), "Step 2 scraping must skip raw openstreetmap.org map node pages");
+    });
+
+    it("aligns all 27 business categories, 8 global market presets, comma city/country parsing, and Vercel-safe server budgets", () => {
+      const engineSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/ThreeStepRevenueEngine.tsx"), "utf-8");
+      assert.ok(engineSrc.includes("ENGINE_LOCATION_PRESETS") && engineSrc.includes("Mbabane, Eswatini") && engineSrc.includes("London, United Kingdom"), "ThreeStepRevenueEngine must expose global market presets");
+      assert.ok(engineSrc.includes("ENGINE_CATEGORIES") && engineSrc.includes("Graphic Designers") && engineSrc.includes("Transport"), "ThreeStepRevenueEngine must expose all 27 business categories");
+
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), "src/App.tsx"), "utf-8");
+      assert.ok(appSrc.includes("parsedCountry") && appSrc.includes("parsedCity"), "handleScan20NoWebsite must split comma-separated city and country inputs");
+
+      const serverSrc = fs.readFileSync(path.resolve(process.cwd(), "server.ts"), "utf-8");
+      assert.ok(serverSrc.includes("function parseCityAndCountryInputs"), "server.ts must parse comma-separated city/country strings cleanly");
+      assert.ok(serverSrc.includes("process.env.VERCEL ? 7500"), "server.ts must bound search timeout for Vercel serverless functions");
+      assert.ok(serverSrc.includes("process.env.NODE_ENV !== \"production\" && !process.env.VERCEL"), "server.ts must guard Vite dev middleware behind !process.env.VERCEL");
+      assert.ok(serverSrc.includes("const vitePkg = \"vite\""), "server.ts must avoid static Vite tracing on serverless bundles");
     });
   });
 

@@ -546,7 +546,7 @@ Provide a concise 2-sentence executive summary and a persuasive 3-part moderniza
 }`;
 
         const aiResponse = await generateContentWithRetry({
-          model: "gemini-3.8-flash",
+          model: "gemini-4-hydrogen",
           contents: aiPrompt,
           config: {
             responseMimeType: "application/json"

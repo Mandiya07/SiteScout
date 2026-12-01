@@ -34,13 +34,53 @@ export function getGeminiClient(): GoogleGenAI {
   return aiInstance;
 }
 
-// Robust wrapper with exponential backoff retries and automatic backup model fallback
+let quotaCooldownUntil = 0;
+const QUOTA_COOLDOWN_MS = 60 * 1000;
+
+export function isQuotaExceededError(error: any): boolean {
+  if (!error) return false;
+  if (error?.status === 429 || error?.code === 429 || error?.error?.code === 429) return true;
+  const errorStr =
+    typeof error === "string"
+      ? error
+      : `${error?.message || ""} ${error?.status || ""} ${JSON.stringify(error, Object.getOwnPropertyNames(error))}`;
+  return (
+    errorStr.includes("Quota exceeded") ||
+    errorStr.includes("exceeded your current quota") ||
+    errorStr.includes("RESOURCE_EXHAUSTED") ||
+    errorStr.includes("resource_exhausted")
+  );
+}
+
+export function isGeminiQuotaCoolingDown(): boolean {
+  return Date.now() < quotaCooldownUntil;
+}
+
+export function getGeminiQuotaCooldownSeconds(): number {
+  return Math.max(0, Math.ceil((quotaCooldownUntil - Date.now()) / 1000));
+}
+
+export function resetGeminiQuotaCooldown(): void {
+  quotaCooldownUntil = 0;
+}
+
+// Robust wrapper with exponential backoff retries, shared quota cooldown, and active backup model fallback
 export async function generateContentWithRetry(params: any, maxRetries = 2, initialDelayMs = 500): Promise<any> {
+  if (isGeminiQuotaCoolingDown()) {
+    const waitSec = getGeminiQuotaCooldownSeconds();
+    const cooldownErr: any = new Error(
+      `Gemini API quota cooldown active (${waitSec}s remaining). Check your plan/billing details or wait a moment before retrying.`
+    );
+    cooldownErr.status = 429;
+    cooldownErr.code = 429;
+    throw cooldownErr;
+  }
+
   const ai = getGeminiClient();
   let delay = initialDelayMs;
   let lastError: any = null;
-  const originalModel = params.model || "gemini-2.5-flash";
-  const candidateModels = [originalModel, "gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-flash-latest"];
+  const originalModel = params.model || "gemini-4-hydrogen";
+  const candidateModels = [originalModel, "gemini-4-hydrogen", "gemini-3.1-flash-lite"];
   const modelsToTry = Array.from(new Set(candidateModels));
 
   for (const modelName of modelsToTry) {
@@ -52,49 +92,44 @@ export async function generateContentWithRetry(params: any, maxRetries = 2, init
           ...params,
           model: modelName,
         });
+        quotaCooldownUntil = 0;
         return response;
       } catch (error: any) {
         lastError = error;
-        console.log(`[Gemini SDK Service Status] ${modelName} - status code ${error?.status || error?.code || "unavailable"} (attempt ${attempt}/${maxRetries})`);
-        
+        const statusLabel = error?.status || error?.code || error?.error?.code || "unavailable";
+        console.log(`[Gemini SDK Service Status] ${modelName} - status ${statusLabel} (attempt ${attempt}/${maxRetries})`);
+
+        if (isQuotaExceededError(error)) {
+          quotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
+          console.log(`[Gemini API Service] Quota/rate limit (429 RESOURCE_EXHAUSTED) on ${modelName}. Entering 60s cooldown to preserve quota.`);
+          throw error;
+        }
+
         if (error?.status === 400 || error?.status === 401 || error?.status === 403 || error?.status === 404) {
-          console.log(`[Gemini API Service Early Exit] Non-transient status ${error.status}. Skipping retries for ${modelName}.`);
+          console.log(`[Gemini API Service Early Exit] Non-transient status ${error.status} on ${modelName}. Switching to backup model.`);
           break; // Switch to next model immediately
         }
 
-        const errorStr = typeof error === 'string' ? error : JSON.stringify(error, Object.getOwnPropertyNames(error));
-        const isQuotaExceeded = error?.status === 429 || error?.code === 429 || errorStr.includes('Quota exceeded') || errorStr.includes('RESOURCE_EXHAUSTED') || errorStr.includes('resource_exhausted');
-        const isHighDemand = error?.status === 503 || error?.code === 503 || error?.error?.code === 503 || error?.error?.status === "UNAVAILABLE" || errorStr.includes('503') || errorStr.includes('high demand') || errorStr.includes('UNAVAILABLE') || errorStr.includes('overloaded');
-        
-        // If Google Search tool quota was exhausted, try direct generation without search tool
-        if (isQuotaExceeded && params.config?.tools?.some((t: any) => t.googleSearch)) {
-          console.log(`[Gemini API Service] Search grounding tool quota limit reached on ${modelName}. Attempting tool-less generation fallback...`);
-          try {
-            const noToolParams = {
-              ...params,
-              model: modelName,
-              config: {
-                ...params.config,
-                tools: undefined
-              }
-            };
-            const directRes = await ai.models.generateContent(noToolParams);
-            return directRes;
-          } catch (toolFallbackErr) {
-            // Direct generation on this model also hit quota/error - switch to backup model
-            console.log(`[Gemini API Service] Tool-less fallback on ${modelName} transitioned to next backup model candidate.`);
-          }
-        }
+        const errorStr = typeof error === "string" ? error : JSON.stringify(error, Object.getOwnPropertyNames(error));
+        const isHighDemand =
+          error?.status === 503 ||
+          error?.code === 503 ||
+          error?.error?.code === 503 ||
+          error?.error?.status === "UNAVAILABLE" ||
+          errorStr.includes("503") ||
+          errorStr.includes("high demand") ||
+          errorStr.includes("UNAVAILABLE") ||
+          errorStr.includes("overloaded");
 
-        if (isQuotaExceeded || isHighDemand) {
-          console.log(`[Gemini API Service Early Exit] High demand or quota limit detected for ${modelName}. Switching to next backup model candidate.`);
-          break; // Switch to next model immediately
+        if (isHighDemand) {
+          console.log(`[Gemini API Service Early Exit] High demand detected for ${modelName}. Switching to next backup model candidate.`);
+          break;
         }
 
         if (attempt < maxRetries) {
           const jitter = Math.floor(Math.random() * 150);
           const actualDelay = delay + jitter;
-          console.log(`[Gemini API Service] Transient issue on ${modelName}. Retrying in ${actualDelay}ms (delay ${delay}ms + jitter ${jitter}ms)...`);
+          console.log(`[Gemini API Service] Transient issue on ${modelName}. Retrying in ${actualDelay}ms...`);
           await new Promise((resolve) => setTimeout(resolve, actualDelay));
           delay = Math.floor(delay * 1.5);
         } else if (modelsToTry.indexOf(modelName) < modelsToTry.length - 1) {

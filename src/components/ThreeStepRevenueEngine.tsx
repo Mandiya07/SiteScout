@@ -19,6 +19,47 @@ interface ThreeStepRevenueEngineProps {
   isScanning: boolean;
 }
 
+const ENGINE_CATEGORIES = [
+  { id: "Restaurants", name: "Restaurants & Diners" },
+  { id: "Salons", name: "Salons, Spas & Barbers" },
+  { id: "Car Dealerships", name: "Car Dealerships & Auto Sales" },
+  { id: "Construction", name: "Construction & Civil Works" },
+  { id: "Lawyers", name: "Lawyers & Legal Practices" },
+  { id: "Real Estate", name: "Real Estate & Property Agencies" },
+  { id: "Tour Operators", name: "Tour Operators & Travel Agencies" },
+  { id: "Schools", name: "Schools & Academies" },
+  { id: "Medical Practices", name: "Medical Practices & Clinics" },
+  { id: "Retailers", name: "Retailers & Boutiques" },
+  { id: "Caterers", name: "Caterers & Food Services" },
+  { id: "Funeral Businesses", name: "Funeral Parlours & Services" },
+  { id: "Mechanics", name: "Mechanics & Auto Repairs" },
+  { id: "Security Companies", name: "Security Companies & Guards" },
+  { id: "Cleaning Companies", name: "Cleaning Companies & Janitorial" },
+  { id: "Graphic Designers", name: "Graphic Designers (Partner)" },
+  { id: "Photographers", name: "Photographers (Partner)" },
+  { id: "Accountants", name: "Accountants (Partner)" },
+  { id: "Printers", name: "Printers & Print Shops (Partner)" },
+  { id: "Sign Companies", name: "Sign Companies (Partner)" },
+  { id: "Social Media Managers", name: "Social Media Managers (Partner)" },
+  { id: "IT Technicians", name: "IT Technicians & MSPs (Partner)" },
+  { id: "Marketing Agencies", name: "Marketing Agencies (Partner)" },
+  { id: "Event Planners", name: "Event Planners (Partner)" },
+  { id: "Branding Companies", name: "Branding Companies (Partner)" },
+  { id: "Agriculture", name: "Agriculture & Farming" },
+  { id: "Transport", name: "Transport & Logistics" }
+];
+
+const ENGINE_LOCATION_PRESETS = [
+  { label: "Mbabane, Eswatini", value: "Mbabane, Eswatini" },
+  { label: "Johannesburg, SA", value: "Johannesburg, South Africa" },
+  { label: "London, UK", value: "London, United Kingdom" },
+  { label: "Austin, USA", value: "Austin, TX, USA" },
+  { label: "Nairobi, Kenya", value: "Nairobi, Kenya" },
+  { label: "Toronto, Canada", value: "Toronto, Canada" },
+  { label: "Dubai, UAE", value: "Dubai, UAE" },
+  { label: "Sydney, Australia", value: "Sydney, Australia" }
+];
+
 export default function ThreeStepRevenueEngine({
   onScanBusinesses,
   onBuildWebsite,
@@ -30,8 +71,8 @@ export default function ThreeStepRevenueEngine({
   isScanning
 }: ThreeStepRevenueEngineProps) {
   // Step 1 Form States
-  const [cityInput, setCityInput] = useState("Austin, TX");
-  const [categoryInput, setCategoryInput] = useState("Local Contractors & Trades");
+  const [cityInput, setCityInput] = useState("Austin, TX, USA");
+  const [categoryInput, setCategoryInput] = useState("Construction");
   const [detectingLocation, setDetectingLocation] = useState(false);
 
   // Step 3 Outbound Pitch States
@@ -248,9 +289,28 @@ Can I send you a quick preview link on WhatsApp or SMS right now so you can take
 
             <div className="space-y-3 pt-1">
               <div>
-                <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 uppercase block mb-1">
-                  Location (City or Radius)
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 uppercase">
+                    Location (City &amp; Country)
+                  </label>
+                  <span className="text-[10px] font-semibold text-slate-400">Global Market Presets</span>
+                </div>
+                <div className="flex flex-wrap gap-1 mb-2">
+                  {ENGINE_LOCATION_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setCityInput(preset.value)}
+                      className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold border transition-colors cursor-pointer ${
+                        cityInput.toLowerCase() === preset.value.toLowerCase()
+                          ? "bg-blue-600 text-white border-blue-600"
+                          : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
                 <div className="flex gap-1.5">
                   <div className="relative flex-1">
                     <MapPin className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
@@ -258,7 +318,7 @@ Can I send you a quick preview link on WhatsApp or SMS right now so you can take
                       type="text"
                       value={cityInput}
                       onChange={(e) => setCityInput(e.target.value)}
-                      placeholder="e.g. Austin, TX or London"
+                      placeholder="e.g. Austin, TX, USA or London, UK"
                       className="w-full rounded-xl border border-slate-200 pl-8.5 pr-3 py-2 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white focus:outline-none focus:border-blue-500"
                     />
                   </div>
@@ -275,27 +335,22 @@ Can I send you a quick preview link on WhatsApp or SMS right now so you can take
               </div>
 
               <div>
-                <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 uppercase block mb-1">
-                  Industry / Category
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 uppercase">
+                    Industry / Category
+                  </label>
+                  <span className="text-[10px] text-slate-400">{ENGINE_CATEGORIES.length} Categories</span>
+                </div>
                 <select
                   value={categoryInput}
                   onChange={(e) => setCategoryInput(e.target.value)}
                   className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white focus:outline-none focus:border-blue-500"
                 >
-                  <option value="Local Contractors & Trades">Local Contractors &amp; Trades (Plumbers, Electricians)</option>
-                  <option value="Bakeries, Cafes & Restaurants">Bakeries, Cafes &amp; Restaurants</option>
-                  <option value="Auto Repair & Mechanics">Auto Repair &amp; Mechanics</option>
-                  <option value="Salons, Barbershops & Spas">Salons, Barbershops &amp; Spas</option>
-                  <option value="Law Firms & Accountants">Law Firms &amp; Accountants</option>
-                  <option value="Medical, Dental & Clinics">Medical, Dental &amp; Clinics</option>
-                  <option value="Real Estate & Property Agencies">Real Estate &amp; Property Agencies</option>
-                  <option value="Tour Operators & Travel Agencies">Tour Operators &amp; Travel Agencies</option>
-                  <option value="Retailers & Boutiques">Retailers &amp; Boutiques</option>
-                  <option value="Schools & Academies">Schools &amp; Academies</option>
-                  <option value="Marketing & IT Agencies">Marketing &amp; IT Agencies</option>
-                  <option value="Transport & Logistics">Transport &amp; Logistics</option>
-                  <option value="Gyms, Fitness & Yoga">Gyms, Fitness &amp; Yoga</option>
+                  {ENGINE_CATEGORIES.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>

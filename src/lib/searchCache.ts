@@ -153,13 +153,13 @@ export function classifySearchError(error: any): ClassifiedSearchError {
     };
   }
 
-  if (status === 429 || messageStr.includes("429") || messageStr.includes("Quota exceeded") || messageStr.includes("RESOURCE_EXHAUSTED")) {
+  if (status === 429 || messageStr.includes("429") || messageStr.includes("Quota exceeded") || messageStr.includes("exceeded your current quota") || messageStr.includes("RESOURCE_EXHAUSTED")) {
     return {
       isTransient: true,
       errorCode: "RATE_LIMITED",
       statusCode: 429,
-      message: "Search provider rate limit or quota exceeded. Please wait a moment before searching again.",
-      retryAfterSeconds: 30
+      message: "Gemini API rate limit or quota exceeded (429). Please check your plan/billing details or wait before retrying.",
+      retryAfterSeconds: 60
     };
   }
 

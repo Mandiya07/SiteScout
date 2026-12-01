@@ -27,23 +27,24 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
     let refreshing = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
       if (refreshing) return;
-      const reloadKey = 'sitescout_sw_reloaded';
-      if (!sessionStorage.getItem(reloadKey)) {
-        refreshing = true;
-        sessionStorage.setItem(reloadKey, '1');
-        window.location.reload();
-      }
+      refreshing = true;
+      window.location.reload();
     });
 
     const updateSW = registerSW({
       immediate: true,
       onNeedRefresh() {
+        console.log('[PWA] New deployment version detected, activating update...');
         updateSW(true).catch(() => {});
       },
       onRegisteredSW(swUrl, registration) {
         console.log('[PWA] Workbox Service Worker registered:', swUrl);
         if (registration) {
           registration.update().catch(() => {});
+          // Periodically check for new deployment updates every 60 seconds
+          setInterval(() => {
+            registration.update().catch(() => {});
+          }, 60 * 1000);
         }
       },
       onOfflineReady() {

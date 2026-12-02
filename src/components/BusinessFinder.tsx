@@ -4,17 +4,19 @@ import {
   Download, Copy, Check, Sparkles, Layers, Phone, Globe, MessageSquare, 
   ShoppingBag, Calendar, Mail, Smartphone, ShieldAlert, Zap, SlidersHorizontal,
   ChevronDown, Database, ExternalLink, CheckCircle2, XCircle, ChevronLeft, ChevronRight,
-  Loader2, Radar
+  Loader2, Radar, Trash2
 } from 'lucide-react';
 import { Business, SearchFilters, DigitalDeficitAudit, GeneratedSite } from '../types';
 import { SearchHistorySidebar } from './SearchHistorySidebar';
 import { hasAuthenticBusinessEmail } from '../lib/searchNormalization';
+import { deduplicateAndIngestBusinesses } from '../lib/businessIdentity';
 
 interface BusinessFinderProps {
   businesses: Business[];
   loading: boolean;
   onSearch: (filters: SearchFilters) => void;
   onAnalyze: (business: Business) => void;
+  onDeleteBusiness?: (business: Business) => void;
   userSites?: GeneratedSite[];
   onOpenPreview?: (site: GeneratedSite, business?: Business) => void;
   onDeepLookupContacts?: (
@@ -94,7 +96,7 @@ const DEFICIT_DEFINITIONS: { key: keyof DigitalDeficitAudit; label: string; icon
   { key: "missingContact", label: "No Contact Links", icon: Phone, tip: "No tel: or mailto: links detected on page" }
 ];
 
-export default function BusinessFinder({ businesses, loading, onSearch, onAnalyze, userSites = [], onOpenPreview, onDeepLookupContacts }: BusinessFinderProps) {
+export default function BusinessFinder({ businesses, loading, onSearch, onAnalyze, onDeleteBusiness, userSites = [], onOpenPreview, onDeepLookupContacts }: BusinessFinderProps) {
   const [filters, setFilters] = useState<SearchFilters>({
     country: 'Eswatini',
     city: 'Mbabane',
@@ -120,6 +122,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
   const [pageSize, setPageSize] = useState<number>(20);
   const [enrichingBatch, setEnrichingBatch] = useState<boolean>(false);
   const [enrichingRowId, setEnrichingRowId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [lookupFeedback, setLookupFeedback] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
 
   const handleSearch = (e: React.FormEvent) => {
@@ -165,13 +168,18 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
     return b.isDemo === true || b.dataType === "demo" || b.evidence?.verificationStatus === "sample_demo";
   };
 
-  const realCount = useMemo(() => businesses.filter(b => !isDemoBusiness(b)).length, [businesses]);
+  const realBusinesses = useMemo(
+    () => deduplicateAndIngestBusinesses([], businesses.filter(b => !isDemoBusiness(b))).consolidated,
+    [businesses]
+  );
+
+  const realCount = realBusinesses.length;
   const demoCount = useMemo(() => businesses.filter(b => isDemoBusiness(b)).length, [businesses]);
   
   // Pipeline Branch counts
-  const branchACount = useMemo(() => businesses.filter(b => b.presence?.hasWebsite || b.pipelineBranch === "BRANCH_A_WEBSITE_AUDITED").length, [businesses]);
-  const branchBCount = useMemo(() => businesses.filter(b => (!b.presence?.hasWebsite) || b.pipelineBranch === "BRANCH_B_CANDIDATE_VERIFIED").length, [businesses]);
-  const hasEmailCount = useMemo(() => businesses.filter(b => !isDemoBusiness(b) && hasAuthenticBusinessEmail(b)).length, [businesses]);
+  const branchACount = useMemo(() => realBusinesses.filter(b => b.presence?.hasWebsite || b.pipelineBranch === "BRANCH_A_WEBSITE_AUDITED").length, [realBusinesses]);
+  const branchBCount = useMemo(() => realBusinesses.filter(b => (!b.presence?.hasWebsite) || b.pipelineBranch === "BRANCH_B_CANDIDATE_VERIFIED").length, [realBusinesses]);
+  const hasEmailCount = useMemo(() => realBusinesses.filter(b => hasAuthenticBusinessEmail(b)).length, [realBusinesses]);
 
   // Memoized deficit cache using WeakMap for optimal garbage collection and rendering performance
   const deficitCache = useMemo(() => new WeakMap<Business, DigitalDeficitAudit>(), []);
@@ -207,8 +215,8 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
   };
 
   const filteredAndSortedBusinesses = useMemo(() => {
-    // Strictly filter out any demo or synthetic records - only live directory records
-    let result = businesses.filter(b => !isDemoBusiness(b));
+    // Strictly use canonically deduplicated live directory records
+    let result = [...realBusinesses];
 
     // Apply Pipeline Branch filter (Branch A Website Audited vs Branch B Candidate Verified)
     if (branchFilter === 'branch_a') {
@@ -251,7 +259,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
     });
 
     return result;
-  }, [businesses, branchFilter, noWebsiteOnly, emailOnly, activeDeficitFilters, sortOrder, deficitCache]);
+  }, [realBusinesses, branchFilter, noWebsiteOnly, emailOnly, activeDeficitFilters, sortOrder, deficitCache]);
 
   // Reset page when filter criteria change
   useEffect(() => {
@@ -957,14 +965,14 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {paginatedBusinesses.map((biz, idx) => {
+                {paginatedBusinesses.map((biz) => {
                   const defs = getBusinessDeficits(biz);
                   const defCount = biz.deficitCount ?? Object.values(defs).filter(Boolean).length;
                   const score = biz.presenceScore ?? 40;
 
                   return (
                     <tr 
-                      key={`${biz.id}-${idx}`} 
+                      key={biz.id} 
                       className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
                     >
                       <td className="px-5 py-4">
@@ -1175,6 +1183,40 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                                   ? "Generate Website"
                                   : "Audit Deficits & Pitch"} <ArrowRight className="h-3.5 w-3.5" />
                               </button>
+                              {onDeleteBusiness && (
+                                confirmDeleteId === biz.id ? (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setConfirmDeleteId(null);
+                                        onDeleteBusiness(biz);
+                                      }}
+                                      className="rounded-xl px-2.5 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white transition-colors cursor-pointer"
+                                      title="Confirm permanent deletion"
+                                    >
+                                      Confirm Delete
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteId(null)}
+                                      className="rounded-xl px-2.5 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300 transition-colors cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(biz.id)}
+                                    className="inline-flex items-center justify-center rounded-xl p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 dark:hover:text-rose-400 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
+                                    title="Delete lead permanently"
+                                    aria-label={`Delete ${biz.name}`}
+                                  >
+                                    <Trash2 className="h-4 w-4" />
+                                  </button>
+                                )
+                              )}
                             </div>
                           );
                         })()}

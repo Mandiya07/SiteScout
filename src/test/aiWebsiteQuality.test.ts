@@ -43,6 +43,24 @@ import {
   resetGeminiQuotaCooldown,
   generateContentWithRetry
 } from "../../server/services/geminiService";
+import {
+  deduplicateAndIngestBusinesses,
+  matchBusinessRecord,
+  buildLeadTombstone,
+  matchesLeadTombstone,
+  filterOutDeletedLeads
+} from "../lib/businessIdentity";
+import {
+  clearBusinessPersistenceStore,
+  saveBusinessRecord,
+  deleteBusinessRecord,
+  getBusinessRecord,
+  getLocalBusinessCache,
+  ingestAndPersistBusinesses,
+  getDeletedLeadTombstones,
+  deleteSiteRecord,
+  getDeletedSiteIds
+} from "../lib/businessPersistence";
 import { Business, GeneratedSite, BusinessTruthProfile } from "../types";
 
 describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", () => {
@@ -1200,6 +1218,155 @@ describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", (
       assert.ok(serverSrc.includes("process.env.VERCEL ? 7500"), "server.ts must bound search timeout for Vercel serverless functions");
       assert.ok(serverSrc.includes("process.env.NODE_ENV !== \"production\" && !process.env.VERCEL"), "server.ts must guard Vite dev middleware behind !process.env.VERCEL");
       assert.ok(serverSrc.includes("const vitePkg = \"vite\""), "server.ts must avoid static Vite tracing on serverless bundles");
+    });
+  });
+
+  describe("R. Zero Duplicate Leads & Persistent Lead/Site Deletion Tombstones", () => {
+    it("collapses multi-source duplicate leads with different IDs while keeping distinct locations separate", () => {
+      const osmRecord = {
+        id: "biz_src_osm_node_9911",
+        sourceId: "osm_node_9911",
+        name: "Inyatsi Civil Contractors",
+        category: "Construction",
+        address: "Mbabane, Eswatini",
+        phone: "+268 2404 9911",
+        sourceUrl: "https://www.openstreetmap.org/node/9911",
+        reviewsCount: 5,
+        rating: 4.5,
+        description: "Civil contractor from OSM"
+      };
+
+      const cicRecord = {
+        id: "biz_src_cic_b4_012",
+        sourceId: "CIC-B4-012",
+        name: "Inyatsi Civil Contractors Ltd",
+        category: "Construction",
+        address: "Plot 44 Industrial Sites, Mbabane, Eswatini",
+        phone: "2404 9911",
+        email: "tenders@inyatsicivil.co.sz",
+        sourceUrl: "https://www.cic.co.sz/contractors/contractors-directory/",
+        reviewsCount: 12,
+        rating: 4.7,
+        description: "CIC registered contractor"
+      };
+
+      const secondCicContractor = {
+        id: "biz_src_cic_b4_099",
+        sourceId: "CIC-B4-099",
+        name: "Mbabane Steel Fabricators",
+        category: "Construction",
+        address: "Plot 88 Matsapha, Eswatini",
+        phone: "+268 2518 4422",
+        email: "sales@mbabanesteel.co.sz",
+        sourceUrl: "https://www.cic.co.sz/contractors/contractors-directory/",
+        reviewsCount: 8,
+        rating: 4.6,
+        description: "Distinct contractor listed on the same CIC directory page"
+      };
+
+      const branchDifferentCity = {
+        id: "biz_loc_inyatsi_manzini",
+        name: "Inyatsi Civil Contractors",
+        category: "Construction",
+        address: "Ngwane Street, Manzini, Eswatini",
+        phone: "+268 2505 8800",
+        reviewsCount: 3,
+        rating: 4.3,
+        description: "Manzini branch office"
+      };
+
+      const ing = deduplicateAndIngestBusinesses([osmRecord as any], [cicRecord, secondCicContractor, branchDifferentCity]);
+      assert.strictEqual(ing.consolidated.length, 3, "Must collapse duplicate Inyatsi while preserving second CIC contractor and distinct Manzini branch");
+
+      const mergedInyatsi = ing.consolidated.find(b => b.name.includes("Inyatsi") && b.address.includes("Mbabane"));
+      assert.ok(mergedInyatsi, "Mbabane Inyatsi record must exist");
+      assert.strictEqual(mergedInyatsi!.email, "tenders@inyatsicivil.co.sz", "Enriched CIC email must merge into existing OSM record");
+
+      // Collapsing pre-existing duplicates already present in an array
+      const preDuped = deduplicateAndIngestBusinesses([osmRecord as any, cicRecord as any], []);
+      assert.strictEqual(preDuped.consolidated.length, 1, "Pre-existing cross-ID duplicates in database array must collapse to 1");
+    });
+
+    it("keeps deleted leads and sites permanently deleted across re-search, re-import, and save attempts", async () => {
+      clearBusinessPersistenceStore();
+
+      const targetLead = {
+        id: "biz_src_osm_node_4422",
+        sourceId: "osm_node_4422",
+        name: "Royal Valley Plumbing",
+        category: "Plumbing",
+        address: "Ezulwini Valley, Mbabane, Eswatini",
+        phone: "+268 7612 3456",
+        email: "dispatch@royalvalleyplumbing.co.sz",
+        websiteUrl: "https://royalvalleyplumbing.co.sz"
+      };
+
+      const saved = await saveBusinessRecord(targetLead, "usr_test_owner");
+      assert.strictEqual(saved.success, true);
+      assert.strictEqual(getLocalBusinessCache().length, 1);
+
+      const delRes = await deleteBusinessRecord(saved.business.id, "usr_test_owner", { businessRecord: saved.business });
+      assert.strictEqual(delRes.success, true);
+      assert.strictEqual(await getBusinessRecord(saved.business.id), null, "Deleted lead must return null from getBusinessRecord");
+      assert.strictEqual(getDeletedLeadTombstones().length, 1, "Tombstone must be recorded upon deletion");
+
+      // Re-discovery from another provider with a brand new ID + slightly varied formatting must stay blocked
+      const rediscoveredVariant = {
+        id: "biz_src_ai_search_998877",
+        name: "Royal Valley Plumbing (Pty) Ltd",
+        category: "Plumbing",
+        address: "Mbabane, Eswatini",
+        phone: "7612 3456",
+        email: "dispatch@royalvalleyplumbing.co.sz"
+      };
+
+      assert.strictEqual(
+        matchesLeadTombstone(rediscoveredVariant, getDeletedLeadTombstones()),
+        true,
+        "Rediscovered variant with same phone/email/name must match tombstone"
+      );
+
+      // Distinct Manzini branch of same name must NOT be blocked
+      const otherBranch = {
+        id: "biz_loc_royal_manzini",
+        name: "Royal Valley Plumbing",
+        category: "Plumbing",
+        address: "Manzini Central, Eswatini",
+        phone: "+268 2505 7711"
+      };
+      assert.strictEqual(
+        matchesLeadTombstone(otherBranch, getDeletedLeadTombstones()),
+        false,
+        "Distinct branch in different city and phone must not be blocked by Mbabane deletion tombstone"
+      );
+
+      const reIngest = await ingestAndPersistBusinesses([rediscoveredVariant, otherBranch], "usr_test_owner");
+      assert.strictEqual(reIngest.added.length, 1, "Only non-deleted branch should be ingested");
+      assert.strictEqual(reIngest.consolidated.length, 1);
+      assert.strictEqual(reIngest.consolidated[0].address, "Manzini Central, Eswatini");
+
+      const reSaveAttempt = await saveBusinessRecord(rediscoveredVariant, "usr_test_owner");
+      assert.strictEqual(reSaveAttempt.success, false, "Direct saveBusinessRecord must reject previously deleted lead");
+
+      // Site deletion tombstone check
+      await deleteSiteRecord("site_demo_999", "usr_test_owner");
+      assert.strictEqual(getDeletedSiteIds().has("site_demo_999"), true, "Deleted site ID must persist in deleted site tombstones");
+
+      clearBusinessPersistenceStore();
+    });
+
+    it("wires canonical deduplication and delete actions across UI, App, server, and filterAndRankSearchResults", () => {
+      const serverSrc = fs.readFileSync(path.resolve(process.cwd(), "server.ts"), "utf-8");
+      assert.ok(serverSrc.includes("deduplicateAndIngestBusinesses([], validRelevantBizs)"), "server.ts must use canonical entity deduplication");
+
+      const pipelineSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/ProspectPipeline.tsx"), "utf-8");
+      assert.ok(pipelineSrc.includes("onDeleteProspect") && pipelineSrc.includes("key={biz.id}"), "ProspectPipeline must support permanent lead deletion and unique keys");
+
+      const finderSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/BusinessFinder.tsx"), "utf-8");
+      assert.ok(finderSrc.includes("onDeleteBusiness") && finderSrc.includes("key={biz.id}"), "BusinessFinder must support permanent lead deletion and unique keys");
+
+      const appSrc = fs.readFileSync(path.resolve(process.cwd(), "src/App.tsx"), "utf-8");
+      assert.ok(appSrc.includes("handleDeleteProspect") && appSrc.includes("handleDeleteSite"), "App.tsx must wire permanent delete handlers for leads and sites");
     });
   });
 

@@ -1,5 +1,5 @@
 import { Business, EvidenceItem, BusinessVerificationState } from "../types";
-import { resolveDeterministicBusinessId, GENERIC_PLATFORM_DOMAINS } from "./businessIdentity";
+import { resolveDeterministicBusinessId, deduplicateAndIngestBusinesses, GENERIC_PLATFORM_DOMAINS } from "./businessIdentity";
 import { buildBusinessTruthProfile, normalizeUrl, extractDomain } from "./businessTruth";
 import { evaluateProspectQualification } from "./prospectQualification";
 import { assignIndustryTag } from "./industryTagger";
@@ -500,16 +500,8 @@ export function filterAndRankSearchResults(
     return rel.isRelevant;
   });
 
-  // Deduplicate by business ID
-  const seenIds = new Set<string>();
-  const deduplicatedList: Business[] = [];
-
-  for (const biz of relevantList) {
-    if (!seenIds.has(biz.id)) {
-      seenIds.add(biz.id);
-      deduplicatedList.push(biz);
-    }
-  }
+  // Deduplicate across canonical business identity signals (ID, source URL, domain, phone, email, name+address)
+  const deduplicatedList = deduplicateAndIngestBusinesses([], relevantList).consolidated;
 
   // Sort businesses with email addresses first, then by relevance score descending
   return sortBusinessesEmailFirst(deduplicatedList);

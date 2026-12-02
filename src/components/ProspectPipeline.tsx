@@ -7,7 +7,7 @@ import {
   Calendar, CheckCircle2, Clock, Flame, Filter, Plus, FileText, 
   Sparkles, ExternalLink, RefreshCw, XCircle, AlertCircle, Eye,
   Check, ChevronRight, Mail, ShieldCheck, Zap, Layers, History,
-  Award, ArrowUpDown, ClipboardCheck, Upload, FileSpreadsheet, Send, Loader2, Radar
+  Award, ArrowUpDown, ClipboardCheck, Upload, FileSpreadsheet, Send, Loader2, Radar, Trash2
 } from "lucide-react";
 import DraftEmailModal from "./DraftEmailModal";
 import OpportunityScoreModal from "./OpportunityScoreModal";
@@ -26,10 +26,12 @@ import {
   sortPipelineProspects
 } from "../lib/prospectQualification";
 import { buildProspectContactProfile } from "../lib/prospectContactValidation";
+import { deduplicateAndIngestBusinesses } from "../lib/businessIdentity";
 
 interface ProspectPipelineProps {
   prospects: Business[];
   onUpdateProspect: (updated: Business) => void;
+  onDeleteProspect?: (business: Business) => void;
   onSelectBusinessForWebsite: (business: Business) => void;
   onOpenSalesAssistant: (business: Business) => void;
   onOpenProposal: (business: Business) => void;
@@ -68,6 +70,7 @@ interface ProspectPipelineProps {
 export default function ProspectPipeline({
   prospects,
   onUpdateProspect,
+  onDeleteProspect,
   onSelectBusinessForWebsite,
   onOpenSalesAssistant,
   onOpenProposal,
@@ -94,6 +97,7 @@ export default function ProspectPipeline({
   const [enrichingPipelineBatch, setEnrichingPipelineBatch] = useState<boolean>(false);
   const [pipelineLookupNotice, setPipelineLookupNotice] = useState<string | null>(null);
   const [quickSendFeedback, setQuickSendFeedback] = useState<Record<string, { type: "success" | "error"; text: string }>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   
   // Phase 5 Modals & Drawers
   const [scoreModalBiz, setScoreModalBiz] = useState<Business | null>(null);
@@ -103,13 +107,13 @@ export default function ProspectPipeline({
     return biz.isDemo === true || biz.dataType === "demo" || biz.evidence?.verificationStatus === "sample_demo";
   };
 
-  const realProspects = useMemo(() => prospects.filter(p => !isDemoBiz(p)), [prospects]);
+  const realProspects = useMemo(
+    () => deduplicateAndIngestBusinesses([], prospects.filter(p => !isDemoBiz(p))).consolidated,
+    [prospects]
+  );
 
   const filteredProspects = useMemo(() => {
-    const matching = prospects.filter((p) => {
-      // Exclude any demo or synthetic record
-      if (isDemoBiz(p)) return false;
-
+    const matching = realProspects.filter((p) => {
       const canonicalStage = toCanonicalStage(p.salesStage || p.prospectStatus);
       const matchesStatus = selectedStatus === "all" || canonicalStage === selectedStatus;
       
@@ -124,7 +128,7 @@ export default function ProspectPipeline({
       return matchesStatus && matchesQual && matchesSearch;
     });
     return sortPipelineProspects(matching, sortBy);
-  }, [prospects, selectedStatus, qualificationFilter, searchTerm, sortBy]);
+  }, [realProspects, selectedStatus, qualificationFilter, searchTerm, sortBy]);
 
   const handleStageChange = (business: Business, newStage: CanonicalSalesStage) => {
     if (newStage === "WON") {
@@ -353,9 +357,9 @@ export default function ProspectPipeline({
             onChange={(e) => setSelectedStatus(e.target.value)}
             className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500/20"
           >
-            <option value="all">All Stages ({prospects.length})</option>
+            <option value="all">All Stages ({realProspects.length})</option>
             {CANONICAL_STAGES.map(s => {
-              const count = prospects.filter(p => toCanonicalStage(p.salesStage || p.prospectStatus) === s.id).length;
+              const count = realProspects.filter(p => toCanonicalStage(p.salesStage || p.prospectStatus) === s.id).length;
               return (
                 <option key={s.id} value={s.id}>
                   {s.label} ({count})
@@ -451,7 +455,7 @@ export default function ProspectPipeline({
       {/* Canonical Stage KPI Pills (10 Stages) */}
       <div className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-10 gap-2">
         {CANONICAL_STAGES.map((stage) => {
-          const count = prospects.filter(p => toCanonicalStage(p.salesStage || p.prospectStatus) === stage.id).length;
+          const count = realProspects.filter(p => toCanonicalStage(p.salesStage || p.prospectStatus) === stage.id).length;
           const isSelected = selectedStatus === stage.id;
           return (
             <button
@@ -506,7 +510,7 @@ export default function ProspectPipeline({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredProspects.map((biz, idx) => {
+          {filteredProspects.map((biz) => {
             const site = getSiteForBusiness(biz);
             const canonicalStage = toCanonicalStage(biz.salesStage || biz.prospectStatus);
             const stageMeta = getStageMeta(canonicalStage);
@@ -526,7 +530,7 @@ export default function ProspectPipeline({
 
             return (
               <div 
-                key={`${biz.id}-${idx}`}
+                key={biz.id}
                 className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 shadow-sm hover:shadow-md transition-shadow flex flex-col justify-between"
               >
                 <div>
@@ -903,6 +907,41 @@ export default function ProspectPipeline({
                         <Sparkles className="w-3.5 h-3.5" />
                         Build Preview
                       </button>
+                    )}
+
+                    {onDeleteProspect && (
+                      confirmDeleteId === biz.id ? (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              onDeleteProspect(biz);
+                            }}
+                            className="px-2 py-1.5 rounded-lg text-[11px] font-bold bg-rose-600 hover:bg-rose-700 text-white transition-colors cursor-pointer"
+                            title="Confirm permanent deletion"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300 transition-colors cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(biz.id)}
+                          className="p-1.5 rounded-lg bg-slate-100 hover:bg-rose-50 text-slate-500 hover:text-rose-600 dark:bg-slate-800 dark:hover:bg-rose-950/50 dark:text-slate-400 dark:hover:text-rose-400 transition-colors cursor-pointer shrink-0"
+                          title="Delete lead permanently"
+                          aria-label={`Delete ${biz.name}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )
                     )}
                   </div>
 

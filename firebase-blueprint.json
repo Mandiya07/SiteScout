@@ -316,6 +316,76 @@
         }
       },
       "required": ["id", "businessId", "decisionType", "previousStatus", "newStatus", "reason", "timestamp"]
+    },
+    "DeletedLead": {
+      "title": "DeletedLead",
+      "description": "Persistent tombstone record ensuring deleted prospect leads remain deleted across reloads and searches",
+      "type": "object",
+      "properties": {
+        "tombstoneId": {
+          "type": "string",
+          "description": "Deterministic tombstone identifier"
+        },
+        "businessId": {
+          "type": "string",
+          "description": "Deleted business canonical ID"
+        },
+        "sourceId": {
+          "type": "string",
+          "description": "Original directory or registry source ID"
+        },
+        "normalizedName": {
+          "type": "string",
+          "description": "Normalized business name fingerprint"
+        },
+        "normalizedAddress": {
+          "type": "string",
+          "description": "Normalized address fingerprint"
+        },
+        "normalizedCity": {
+          "type": "string",
+          "description": "Normalized city fingerprint"
+        },
+        "normalizedPhone": {
+          "type": "string",
+          "description": "Normalized phone digits fingerprint"
+        },
+        "canonicalDomain": {
+          "type": "string",
+          "description": "Canonical business website domain fingerprint"
+        },
+        "normalizedEmail": {
+          "type": "string",
+          "description": "Lowercase email fingerprint"
+        },
+        "normalizedSourceUrl": {
+          "type": "string",
+          "description": "Normalized source URL fingerprint"
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when lead was deleted"
+        }
+      },
+      "required": ["tombstoneId", "deletedAt"]
+    },
+    "DeletedSite": {
+      "title": "DeletedSite",
+      "description": "Persistent tombstone record ensuring deleted generated website previews remain deleted",
+      "type": "object",
+      "properties": {
+        "siteId": {
+          "type": "string",
+          "description": "Deleted site ID"
+        },
+        "deletedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when site was deleted"
+        }
+      },
+      "required": ["siteId", "deletedAt"]
     }
   },
   "firestore": {
@@ -378,6 +448,18 @@
         "$ref": "#/entities/Proposal"
       },
       "description": "Client pitches and proposals"
+    },
+    "/users/{userId}/deletedLeads/{tombstoneId}": {
+      "schema": {
+        "$ref": "#/entities/DeletedLead"
+      },
+      "description": "User-scoped tombstones for permanently deleted prospect leads"
+    },
+    "/users/{userId}/deletedSites/{siteId}": {
+      "schema": {
+        "$ref": "#/entities/DeletedSite"
+      },
+      "description": "User-scoped tombstones for permanently deleted website previews"
     }
   }
 }

@@ -30,8 +30,20 @@ import ThreeStepRevenueEngine from "./components/ThreeStepRevenueEngine";
 import { generateClientMockSite, resolveEffectiveCategory, getClientMockBusinesses } from "./lib/clientFallback";
 import { generateSecurePreviewToken, sanitizePublicPreview } from "./lib/security";
 import { toCanonicalStage, canonicalToProspectStatus } from "./lib/prospectCrm";
-import { deduplicateAndIngestBusinesses } from "./lib/businessIdentity";
-import { fetchUserBusinesses, saveBusinessRecord, ingestAndPersistBusinesses } from "./lib/businessPersistence";
+import { deduplicateAndIngestBusinesses, filterOutDeletedLeads, buildLeadTombstone, matchBusinessRecord, mergeBusinessRecords } from "./lib/businessIdentity";
+import {
+  fetchUserBusinesses,
+  saveBusinessRecord,
+  ingestAndPersistBusinesses,
+  deleteBusinessRecord,
+  deleteSiteRecord,
+  fetchDeletedLeadTombstones,
+  fetchDeletedSiteIds,
+  getDeletedLeadTombstones,
+  getDeletedSiteIds,
+  getLocalBusinessCache,
+  purgeDeletedLeadsFromOfflineSearchCache
+} from "./lib/businessPersistence";
 import { applyWebsiteUpdate } from "./lib/websiteVersioning";
 import { sortBusinessesEmailFirst } from "./lib/searchNormalization";
 import { 
@@ -133,7 +145,11 @@ function readOfflineSearchCache(filters: SearchFilters): { businesses: Business[
     const key = buildClientSearchCacheKey(filters);
     const match = entries.find((item: any) => item && item.key === key && Array.isArray(item.businesses) && item.businesses.length > 0);
     if (match) {
-      return { businesses: match.businesses, source: `${match.source || 'Cached Search'} (Offline)` };
+      const tombstones = getDeletedLeadTombstones();
+      const filtered = deduplicateAndIngestBusinesses([], filterOutDeletedLeads(match.businesses, tombstones)).consolidated;
+      if (filtered.length > 0) {
+        return { businesses: filtered, source: `${match.source || 'Cached Search'} (Offline)` };
+      }
     }
   } catch (e) {
     // Non-fatal
@@ -474,7 +490,10 @@ export default function App() {
   const [userSites, setUserSites] = useState<GeneratedSite[]>(() => {
     try {
       const cached = localStorage.getItem("sitescout_user_sites");
-      return cached ? JSON.parse(cached) : [];
+      if (!cached) return [];
+      const parsed: GeneratedSite[] = JSON.parse(cached);
+      const deletedSiteIds = getDeletedSiteIds();
+      return Array.isArray(parsed) ? parsed.filter(s => s && !deletedSiteIds.has(s.id)) : [];
     } catch {
       return [];
     }
@@ -518,13 +537,13 @@ export default function App() {
       if (!auth.currentUser || session.uid.startsWith("preview_")) {
         try {
           const cached = localStorage.getItem("sitescout_user_sites");
+          const deletedSiteIds = getDeletedSiteIds();
           if (cached) {
             const parsed: GeneratedSite[] = JSON.parse(cached);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              setUserSites(parsed);
-              if (!generatedSite) {
-                setGeneratedSite(parsed[0]);
-              }
+            const filtered = Array.isArray(parsed) ? parsed.filter(s => s && !deletedSiteIds.has(s.id)) : [];
+            setUserSites(filtered);
+            if (!generatedSite && filtered.length > 0) {
+              setGeneratedSite(filtered[0]);
             }
           }
         } catch (cacheErr) {
@@ -536,21 +555,22 @@ export default function App() {
 
       const fetchUserSites = async () => {
         try {
+          const deletedSiteIds = await fetchDeletedSiteIds(session.uid);
           const q = query(collection(db, "sites"), where("userId", "==", session.uid));
           const querySnapshot = await getDocs(q);
           const sitesList: GeneratedSite[] = [];
           querySnapshot.forEach((docSnap) => {
-            sitesList.push(docSnap.data() as GeneratedSite);
-          });
-          if (sitesList.length > 0) {
-            setUserSites(sitesList);
-            try {
-              localStorage.setItem("sitescout_user_sites", JSON.stringify(sitesList));
-            } catch (e) {}
-            // If no active generatedSite is set but sites exist, default to the first one
-            if (!generatedSite) {
-              setGeneratedSite(sitesList[0]);
+            const siteData = docSnap.data() as GeneratedSite;
+            if (siteData && !deletedSiteIds.has(siteData.id)) {
+              sitesList.push(siteData);
             }
+          });
+          setUserSites(sitesList);
+          try {
+            localStorage.setItem("sitescout_user_sites", JSON.stringify(sitesList));
+          } catch (e) {}
+          if (!generatedSite && sitesList.length > 0) {
+            setGeneratedSite(sitesList[0]);
           }
           setFirestorePermissionNotice(false);
         } catch (e: any) {
@@ -562,12 +582,14 @@ export default function App() {
           // Seamless fallback to local storage cache so user never loses their sites
           try {
             const cached = localStorage.getItem("sitescout_user_sites");
+            const deletedSiteIds = getDeletedSiteIds();
             if (cached) {
               const parsed: GeneratedSite[] = JSON.parse(cached);
-              if (parsed && parsed.length > 0) {
-                setUserSites(parsed);
+              const filtered = Array.isArray(parsed) ? parsed.filter(s => s && !deletedSiteIds.has(s.id)) : [];
+              if (filtered.length > 0) {
+                setUserSites(filtered);
                 if (!generatedSite) {
-                  setGeneratedSite(parsed[0]);
+                  setGeneratedSite(filtered[0]);
                 }
               }
             }
@@ -578,21 +600,28 @@ export default function App() {
       };
       fetchUserSites();
 
-      // Load user's saved businesses from canonical persistence layer (merging so active search lists are preserved)
+      // Load user's saved businesses from canonical persistence layer (canonically deduplicated + tombstone filtered)
       const loadUserBusinesses = async () => {
         try {
-          const bizList = await fetchUserBusinesses(session.uid);
-          const realList = (bizList || []).filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-"));
-          if (realList.length > 0) {
-            setBusinesses(prev => {
-              if (!prev || prev.length === 0) return sortBusinessesEmailFirst(realList);
-              const mergedMap = new Map(realList.map(b => [b.id, b]));
-              prev.forEach(p => {
-                if (!mergedMap.has(p.id)) mergedMap.set(p.id, p);
-              });
-              return sortBusinessesEmailFirst(Array.from(mergedMap.values()));
-            });
+          const [bizList, tombstones] = await Promise.all([
+            fetchUserBusinesses(session.uid),
+            fetchDeletedLeadTombstones(session.uid)
+          ]);
+          const realList = filterOutDeletedLeads(
+            (bizList || []).filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
+            tombstones
+          );
+          if (tombstones.length > 0) {
+            purgeDeletedLeadsFromOfflineSearchCache(tombstones);
           }
+          setBusinesses(prev => {
+            const cleanPrev = filterOutDeletedLeads(
+              (prev || []).filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
+              tombstones
+            );
+            const combined = deduplicateAndIngestBusinesses(realList, cleanPrev, { defaultUserId: session.uid }).consolidated;
+            return sortBusinessesEmailFirst(filterOutDeletedLeads(combined, tombstones));
+          });
         } catch (err) {
           console.error("Error loading user businesses:", err);
         }
@@ -655,6 +684,38 @@ export default function App() {
       } catch (err) {
         console.warn("Activity log error:", err);
       }
+    }
+  };
+
+  const handleDeleteProspect = async (biz: Business) => {
+    if (!biz || !biz.id) return;
+    const tombstone = buildLeadTombstone(biz);
+    setBusinesses(prev =>
+      filterOutDeletedLeads(
+        prev.filter(b => b.id !== biz.id),
+        [tombstone]
+      )
+    );
+    if (selectedBusiness && (selectedBusiness.id === biz.id || filterOutDeletedLeads([selectedBusiness], [tombstone]).length === 0)) {
+      setSelectedBusiness(null);
+    }
+    try {
+      await deleteBusinessRecord(biz.id, session?.uid, { businessRecord: biz });
+    } catch (err) {
+      console.warn("Error permanently deleting prospect:", err);
+    }
+  };
+
+  const handleDeleteSite = async (siteId: string) => {
+    const targetSite = userSites.find(s => s.id === siteId);
+    setUserSites(prev => prev.filter(s => s.id !== siteId));
+    if (generatedSite?.id === siteId) {
+      setGeneratedSite(null);
+    }
+    try {
+      await deleteSiteRecord(siteId, session?.uid, targetSite?.previewToken);
+    } catch (err) {
+      console.warn("Error permanently deleting site:", err);
     }
   };
 
@@ -804,8 +865,10 @@ export default function App() {
 
   const handleImportLeads = async (incomingLeads: Business[]) => {
     try {
-      const result = await ingestAndPersistBusinesses(incomingLeads, session?.uid);
-      setBusinesses(result.consolidated);
+      const tombstones = await fetchDeletedLeadTombstones(session?.uid);
+      const activeIncoming = filterOutDeletedLeads(incomingLeads, tombstones);
+      const result = await ingestAndPersistBusinesses(activeIncoming, session?.uid);
+      setBusinesses(sortBusinessesEmailFirst(filterOutDeletedLeads(result.consolidated, tombstones)));
       setStats(prev => ({
         ...prev,
         found: result.consolidated.length
@@ -816,14 +879,16 @@ export default function App() {
       };
     } catch (err) {
       console.error("Error persisting imported CSV leads:", err);
+      const tombstones = getDeletedLeadTombstones();
+      const activeIncoming = filterOutDeletedLeads(incomingLeads, tombstones);
       let added = 0;
       let updated = 0;
       setBusinesses(prev => {
-        const existingIds = new Set(prev.map(b => b.id));
-        const unique = incomingLeads.filter(b => !existingIds.has(b.id));
-        added = unique.length;
-        updated = incomingLeads.length - added;
-        return [...prev, ...unique];
+        const cleanPrev = filterOutDeletedLeads<Business>(prev, tombstones);
+        const ing = deduplicateAndIngestBusinesses(cleanPrev, activeIncoming, { defaultUserId: session?.uid });
+        added = ing.added.length;
+        updated = ing.updated.length;
+        return sortBusinessesEmailFirst(filterOutDeletedLeads<Business>(ing.consolidated, tombstones));
       });
       return {
         addedCount: added,
@@ -927,7 +992,11 @@ export default function App() {
         };
       };
 
-      setBusinesses(prev => sortBusinessesEmailFirst(prev.map(mergeUpdated)));
+      setBusinesses(prev => {
+        const tombstones = getDeletedLeadTombstones();
+        const updatedList = filterOutDeletedLeads(prev.map(mergeUpdated), tombstones);
+        return sortBusinessesEmailFirst(deduplicateAndIngestBusinesses([], updatedList, { defaultUserId: session?.uid }).consolidated);
+      });
       if (selectedBusiness) {
         setSelectedBusiness(prev => (prev ? mergeUpdated(prev) : prev));
       }
@@ -1054,22 +1123,40 @@ export default function App() {
 
       const pageNum = filters.page || 1;
       const isAppend = pageNum > 1;
+      const tombstones = await fetchDeletedLeadTombstones(session?.uid);
+      const savedCache = getLocalBusinessCache();
 
-      // Always prioritize businesses that have email addresses first
-      resolvedBizs = sortBusinessesEmailFirst(resolvedBizs);
-
-      // Ingest and persist through canonical persistence service in background
-      ingestAndPersistBusinesses(resolvedBizs, session?.uid).catch(err => {
-        console.log("[Ingestion] Background persistence notice:", err);
+      // Suppress previously deleted leads, collapse cross-source duplicates, and preserve existing CRM fields
+      const dedupedFresh = deduplicateAndIngestBusinesses(
+        [],
+        filterOutDeletedLeads(resolvedBizs, tombstones),
+        { defaultUserId: session?.uid }
+      ).consolidated.map(candidate => {
+        const savedMatch = matchBusinessRecord(candidate, savedCache);
+        if (savedMatch.matched && savedMatch.matchedBusiness) {
+          return mergeBusinessRecords(savedMatch.matchedBusiness, candidate);
+        }
+        return candidate;
       });
 
-      // Update the active search directory view
+      resolvedBizs = sortBusinessesEmailFirst(dedupedFresh);
+
+      // Ingest and persist non-deleted results through canonical persistence service in background
+      if (resolvedBizs.length > 0) {
+        ingestAndPersistBusinesses(resolvedBizs, session?.uid).catch(err => {
+          console.log("[Ingestion] Background persistence notice:", err);
+        });
+      }
+
+      // Update the active search directory view canonically (zero duplicates, zero deleted leads)
       if (isAppend) {
         setBusinesses(prev => {
-          const cleanPrev = prev.filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-"));
-          const existingIds = new Set(cleanPrev.map(b => b.id));
-          const uniqueNew = resolvedBizs.filter(b => !existingIds.has(b.id));
-          return sortBusinessesEmailFirst([...cleanPrev, ...uniqueNew]);
+          const cleanPrev = filterOutDeletedLeads<Business>(
+            prev.filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
+            tombstones
+          );
+          const merged = deduplicateAndIngestBusinesses(cleanPrev, resolvedBizs, { defaultUserId: session?.uid }).consolidated;
+          return sortBusinessesEmailFirst(filterOutDeletedLeads<Business>(merged, tombstones));
         });
       } else {
         setBusinesses(resolvedBizs);
@@ -1093,9 +1180,10 @@ export default function App() {
       }
     } catch (error) {
       console.log("Search API notice:", error);
+      const tombstones = getDeletedLeadTombstones();
       const cachedSearch = readOfflineSearchCache(filters);
-      // Absolute safety guarantee: ensure directory catalog is always rendered even on catastrophic network error
-      const emergencyBizs = sortBusinessesEmailFirst(
+      // Absolute safety guarantee: ensure directory catalog is always rendered without deleted or duplicate leads
+      const emergencyRaw =
         cachedSearch?.businesses ||
         getClientMockBusinesses(
           filters.city || "Mbabane",
@@ -1103,13 +1191,22 @@ export default function App() {
           filters.country || "Eswatini",
           filters.keywords || "",
           filters.page || 1
-        )
+        );
+      const emergencyBizs = sortBusinessesEmailFirst(
+        deduplicateAndIngestBusinesses(
+          [],
+          filterOutDeletedLeads(emergencyRaw, tombstones),
+          { defaultUserId: session?.uid }
+        ).consolidated
       );
       if (filters.page && filters.page > 1) {
         setBusinesses(prev => {
-          const cleanPrev = prev.filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-"));
-          const existingIds = new Set(cleanPrev.map(b => b.id));
-          return sortBusinessesEmailFirst([...cleanPrev, ...emergencyBizs.filter(b => !existingIds.has(b.id))]);
+          const cleanPrev = filterOutDeletedLeads<Business>(
+            prev.filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
+            tombstones
+          );
+          const merged = deduplicateAndIngestBusinesses(cleanPrev, emergencyBizs, { defaultUserId: session?.uid }).consolidated;
+          return sortBusinessesEmailFirst(filterOutDeletedLeads<Business>(merged, tombstones));
         });
       } else {
         setBusinesses(emergencyBizs);
@@ -2362,6 +2459,7 @@ export default function App() {
               userId={session?.uid}
               userName={session?.displayName || session?.email || "Agent"}
               onUpdateProspect={handleUpdateProspect}
+              onDeleteProspect={handleDeleteProspect}
               onImportLeads={handleImportLeads}
               onOutreachSent={handleRecordOutreachDispatch}
               onDeepLookupContacts={handleDeepEnrichContacts}
@@ -2434,12 +2532,7 @@ export default function App() {
                 setGeneratedSite(site);
                 setActiveTab("proposals");
               }}
-              onDeleteSite={(siteId) => {
-                setUserSites(prev => prev.filter(s => s.id !== siteId));
-                if (generatedSite?.id === siteId) {
-                  setGeneratedSite(null);
-                }
-              }}
+              onDeleteSite={handleDeleteSite}
               onCreateNewPreview={() => setActiveTab("finder")}
               onUpdateSiteStatus={handleUpdateSiteStatus}
               onUpdateSite={handleSaveDraft}
@@ -2454,6 +2547,7 @@ export default function App() {
               loading={loading} 
               onSearch={(filters) => triggerSearch(filters, false)} 
               onAnalyze={handleAnalyze}
+              onDeleteBusiness={handleDeleteProspect}
               userSites={userSites}
               onDeepLookupContacts={handleDeepEnrichContacts}
               onOpenPreview={(site, biz) => {

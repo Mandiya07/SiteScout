@@ -35,7 +35,22 @@ export const GENERIC_PLATFORM_DOMAINS = new Set([
   "api.whatsapp.com",
   "tiktok.com",
   "youtube.com",
-  "pinterest.com"
+  "pinterest.com",
+  "openstreetmap.org",
+  "cic.co.sz",
+  "swaziyellow.com",
+  "brabys.com",
+  "cylex.co.za",
+  "sa-venues.com",
+  "bizpages.org",
+  "kompass.com",
+  "dnb.com",
+  "zoominfo.com",
+  "opencorporates.com",
+  "companieshouse.gov.uk",
+  "hotfrog.com",
+  "tupalo.com",
+  "foursquare.com"
 ]);
 
 /**
@@ -272,6 +287,7 @@ export type IdentityMatchConfidence =
   | "EXACT_ID"
   | "SOURCE_MATCH"
   | "DOMAIN_MATCH"
+  | "EMAIL_MATCH"
   | "PHONE_MATCH"
   | "NAME_AND_ADDRESS_MATCH"
   | "AMBIGUOUS_NAME_DIFFERENT_LOCATION"
@@ -284,6 +300,56 @@ export interface IdentityMatchResult {
   matchedBusiness?: Business;
   flagForReview?: boolean;
   reviewReason?: string;
+}
+
+export function areEntityNamesCompatible(nameA?: string | null, nameB?: string | null): boolean {
+  const normA = normalizeEntityName(nameA);
+  const normB = normalizeEntityName(nameB);
+  if (!normA || !normB) return true;
+  if (normA === normB) return true;
+  if (normA.length >= 4 && normB.length >= 4) {
+    if (normA.includes(normB) || normB.includes(normA)) return true;
+  }
+  return false;
+}
+
+export function extractNormalizedEmail(email?: string | null): string | null {
+  if (!email || typeof email !== "string") return null;
+  const trimmed = email.trim().toLowerCase();
+  if (!trimmed || !trimmed.includes("@")) return null;
+  if (["unlisted", "none", "n/a", "null", "undefined", "not listed"].includes(trimmed)) return null;
+  return trimmed;
+}
+
+export function arePhoneDigitsEquivalent(phoneA?: string | null, phoneB?: string | null): boolean {
+  const normA = normalizePhoneNumber(phoneA);
+  const normB = normalizePhoneNumber(phoneB);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const digitsA = normA.replace(/\D/g, "");
+  const digitsB = normB.replace(/\D/g, "");
+  if (digitsA.length >= 7 && digitsB.length >= 7) {
+    return digitsA.endsWith(digitsB) || digitsB.endsWith(digitsA);
+  }
+  return false;
+}
+
+function areAddressesCompatibleWithoutConflict(addrA?: string | null, addrB?: string | null): boolean {
+  const a = normalizeAddress(addrA);
+  const b = normalizeAddress(addrB);
+  if (!a || !b || a === "unspecified location" || b === "unspecified location" || a === "local area" || b === "local area") {
+    return false;
+  }
+  if (a === b) return true;
+  const tokensA = a.split(" ").filter(t => t.length >= 3);
+  const tokensB = b.split(" ").filter(t => t.length >= 3);
+  if (tokensA.length === 0 || tokensB.length === 0) return false;
+
+  // Subset containment handles cases like "Mbabane, Eswatini" vs "Sheffield Road, Mbabane, Eswatini"
+  // while keeping distinct addresses ("Plot 44 Industrial Mbabane" vs "Corner Tenbergen Manzini") separate.
+  const aSubsetOfB = tokensA.every(t => tokensB.includes(t));
+  const bSubsetOfA = tokensB.every(t => tokensA.includes(t));
+  return aSubsetOfB || bSubsetOfA;
 }
 
 /**
@@ -311,13 +377,31 @@ export function matchBusinessRecord(
     };
   }
 
-  // 2. Source ID Match
+  // 2. Source ID / Source URL Match (guarded by entity name compatibility so shared directory pages never falsely merge distinct businesses)
+  if ((candidate as any).sourceId) {
+    const candSourceId = String((candidate as any).sourceId).trim();
+    if (candSourceId.length > 3) {
+      const sourceIdMatch = existingBusinesses.find(b => {
+        const bSourceId = (b as any).sourceId ? String((b as any).sourceId).trim() : "";
+        return bSourceId === candSourceId && areEntityNamesCompatible(candidate.name, b.name);
+      });
+      if (sourceIdMatch) {
+        return {
+          matched: true,
+          matchType: "SOURCE_MATCH",
+          confidence: 0.96,
+          matchedBusiness: sourceIdMatch
+        };
+      }
+    }
+  }
+
   if (candidate.sourceUrl || candidate.evidence?.sourceUrls?.[0]) {
     const candidateSrc = normalizeUrl(candidate.sourceUrl || candidate.evidence?.sourceUrls?.[0]);
     if (candidateSrc) {
       const sourceMatch = existingBusinesses.find(b => {
         const bSrc = normalizeUrl(b.sourceUrl || b.evidence?.sourceUrls?.[0]);
-        return bSrc && bSrc === candidateSrc;
+        return bSrc && bSrc === candidateSrc && areEntityNamesCompatible(candidate.name, b.name);
       });
       if (sourceMatch) {
         return {
@@ -330,12 +414,17 @@ export function matchBusinessRecord(
     }
   }
 
-  // 3. Domain Match (non-generic domains only)
-  const candidateDomain = getCanonicalDomain((candidate as any).websiteUrl || candidate.presence?.websiteUrl || candidate.sourceUrl);
-  if (candidateDomain) {
+  // 3. Domain Match (dedicated non-generic website domains only)
+  const candidateOwnDomain = getCanonicalDomain((candidate as any).websiteUrl || candidate.presence?.websiteUrl);
+  const candidateSrcDomain = candidateOwnDomain || getCanonicalDomain(candidate.sourceUrl);
+  if (candidateSrcDomain) {
     const domainMatch = existingBusinesses.find(b => {
-      const bDomain = getCanonicalDomain((b as any).websiteUrl || b.presence?.websiteUrl || b.sourceUrl);
-      return bDomain && bDomain === candidateDomain;
+      const bOwnDomain = getCanonicalDomain((b as any).websiteUrl || b.presence?.websiteUrl);
+      const bDomain = bOwnDomain || getCanonicalDomain(b.sourceUrl);
+      if (!bDomain || bDomain !== candidateSrcDomain) return false;
+      // If both came from own websites, domain match is strong; if relying on sourceUrl domain, enforce compatible names
+      if (candidateOwnDomain && bOwnDomain) return true;
+      return areEntityNamesCompatible(candidate.name, b.name);
     });
     if (domainMatch) {
       return {
@@ -350,46 +439,47 @@ export function matchBusinessRecord(
   // 4. Phone Number Match
   const candidatePhone = normalizePhoneNumber(candidate.phone);
   if (candidatePhone) {
-    const phoneMatch = existingBusinesses.find(b => {
-      const bPhone = normalizePhoneNumber(b.phone);
-      if (!bPhone) return false;
-      if (bPhone === candidatePhone) return true;
-      const bDigits = bPhone.replace(/\D/g, "");
-      const cDigits = candidatePhone.replace(/\D/g, "");
-      if (bDigits.length >= 7 && cDigits.length >= 7) {
-        if (bDigits.endsWith(cDigits) || cDigits.endsWith(bDigits)) return true;
-      }
-      return false;
-    });
+    const phoneMatch = existingBusinesses.find(b =>
+      arePhoneDigitsEquivalent(b.phone, candidatePhone) && areEntityNamesCompatible(candidate.name, b.name)
+    );
     if (phoneMatch) {
-      // Check if names are reasonably compatible (not completely disjoint businesses sharing a trunk line)
-      const candNormName = normalizeEntityName(candidate.name);
-      const existNormName = normalizeEntityName(phoneMatch.name);
-      if (
-        candNormName === existNormName ||
-        candNormName.includes(existNormName) ||
-        existNormName.includes(candNormName) ||
-        !candNormName ||
-        !existNormName
-      ) {
-        return {
-          matched: true,
-          matchType: "PHONE_MATCH",
-          confidence: 0.90,
-          matchedBusiness: phoneMatch
-        };
-      }
+      return {
+        matched: true,
+        matchType: "PHONE_MATCH",
+        confidence: 0.90,
+        matchedBusiness: phoneMatch
+      };
     }
   }
 
-  // 5. Name + Exact Address Match
+  // 4B. Email Match (same non-generic email + compatible name)
+  const candidateEmail = extractNormalizedEmail(candidate.email);
+  if (candidateEmail) {
+    const emailMatch = existingBusinesses.find(b => {
+      const bEmail = extractNormalizedEmail(b.email);
+      return bEmail === candidateEmail && areEntityNamesCompatible(candidate.name, b.name);
+    });
+    if (emailMatch) {
+      return {
+        matched: true,
+        matchType: "EMAIL_MATCH",
+        confidence: 0.92,
+        matchedBusiness: emailMatch
+      };
+    }
+  }
+
+  // 5. Name + Address Match (exact or non-conflicting city/location subset when phones do not conflict)
   const candName = normalizeEntityName(candidate.name);
   const candAddr = normalizeAddress(candidate.address);
-  if (candName.length >= 3 && candAddr.length >= 5) {
+  if (candName.length >= 3 && candAddr.length >= 4) {
     const nameAddrMatch = existingBusinesses.find(b => {
       const bName = normalizeEntityName(b.name);
-      const bAddr = normalizeAddress(b.address);
-      return bName === candName && bAddr === candAddr;
+      if (bName !== candName) return false;
+      const bPhone = normalizePhoneNumber(b.phone);
+      const conflictingPhone = candidatePhone && bPhone && !arePhoneDigitsEquivalent(candidatePhone, bPhone);
+      if (conflictingPhone) return false;
+      return areAddressesCompatibleWithoutConflict(candidate.address, b.address);
     });
     if (nameAddrMatch) {
       return {
@@ -411,8 +501,8 @@ export function matchBusinessRecord(
       const bPhone = normalizePhoneNumber(b.phone);
       
       // If address or phone differs significantly, they are separate branches/entities
-      const differentAddress = candAddr.length >= 4 && bAddr.length >= 4 && candAddr !== bAddr;
-      const differentPhone = candidatePhone && bPhone && candidatePhone !== bPhone;
+      const differentAddress = candAddr.length >= 4 && bAddr.length >= 4 && !areAddressesCompatibleWithoutConflict(candidate.address, b.address);
+      const differentPhone = candidatePhone && bPhone && !arePhoneDigitsEquivalent(candidatePhone, bPhone);
       return differentAddress || differentPhone;
     });
 
@@ -738,7 +828,21 @@ export function deduplicateAndIngestBusinesses(
     defaultUserId?: string;
   }
 ): IngestionResult {
-  const resultDatabase = [...existingDatabase];
+  // Collapse any pre-existing duplicate records inside existingDatabase first
+  const resultDatabase: Business[] = [];
+  for (const existingItem of existingDatabase) {
+    if (!existingItem) continue;
+    const preMatch = matchBusinessRecord(existingItem, resultDatabase);
+    if (preMatch.matched && preMatch.matchedBusiness) {
+      const idx = resultDatabase.findIndex(b => b.id === preMatch.matchedBusiness!.id);
+      if (idx !== -1) {
+        resultDatabase[idx] = mergeBusinessRecords(resultDatabase[idx], existingItem);
+        continue;
+      }
+    }
+    resultDatabase.push(existingItem);
+  }
+
   const added: Business[] = [];
   const updated: Business[] = [];
   const unchanged: Business[] = [];
@@ -822,4 +926,134 @@ export function deduplicateAndIngestBusinesses(
     unchanged,
     flaggedForReview
   };
+}
+
+/**
+ * Persistent Tombstone Fingerprinting for Deleted Leads
+ * Guarantees deleted leads stay deleted even if rediscovered under a different directory ID.
+ */
+export interface LeadTombstone {
+  tombstoneId: string;
+  businessId?: string;
+  sourceId?: string;
+  normalizedName?: string;
+  normalizedAddress?: string;
+  normalizedCity?: string;
+  normalizedPhone?: string;
+  canonicalDomain?: string;
+  normalizedEmail?: string;
+  normalizedSourceUrl?: string;
+  deletedAt: string;
+}
+
+export function buildLeadTombstone(biz: Partial<Business> & { id?: string }): LeadTombstone {
+  const detId = biz.id || resolveDeterministicBusinessId(biz).businessId;
+  const normalizedName = normalizeEntityName(biz.name) || undefined;
+  const normalizedAddress = normalizeAddress(biz.address) || undefined;
+  const normalizedCity = normalizeAddress((biz as any).city) || undefined;
+  const normalizedPhone = normalizePhoneNumber(biz.phone) || undefined;
+  const canonicalDomain = getCanonicalDomain((biz as any).websiteUrl || biz.presence?.websiteUrl) || undefined;
+  const normalizedEmail = extractNormalizedEmail(biz.email) || undefined;
+  const normalizedSourceUrl = normalizeUrl(biz.sourceUrl || biz.evidence?.sourceUrls?.[0]) || undefined;
+  const sourceId = (biz as any).sourceId ? String((biz as any).sourceId).trim() : undefined;
+
+  const tombstoneKey = detId || `${normalizedName || "lead"}:${normalizedAddress || normalizedPhone || "any"}`;
+  const tombstoneId = detId
+    ? `del_${slugify(detId, 48)}_${deterministicHash(tombstoneKey).slice(0, 6)}`
+    : `del_${deterministicHash(tombstoneKey)}`;
+
+  return {
+    tombstoneId,
+    ...(detId ? { businessId: detId } : {}),
+    ...(sourceId ? { sourceId } : {}),
+    ...(normalizedName ? { normalizedName } : {}),
+    ...(normalizedAddress ? { normalizedAddress } : {}),
+    ...(normalizedCity ? { normalizedCity } : {}),
+    ...(normalizedPhone ? { normalizedPhone } : {}),
+    ...(canonicalDomain ? { canonicalDomain } : {}),
+    ...(normalizedEmail ? { normalizedEmail } : {}),
+    ...(normalizedSourceUrl ? { normalizedSourceUrl } : {}),
+    deletedAt: new Date().toISOString()
+  };
+}
+
+export function matchesLeadTombstone(
+  candidate: Partial<Business>,
+  tombstones: LeadTombstone[]
+): boolean {
+  if (!candidate || !Array.isArray(tombstones) || tombstones.length === 0) return false;
+
+  const candDetId = resolveDeterministicBusinessId(candidate).businessId;
+  const candSourceId = (candidate as any).sourceId ? String((candidate as any).sourceId).trim() : "";
+  const candName = normalizeEntityName(candidate.name);
+  const candAddr = normalizeAddress(candidate.address);
+  const candCity = normalizeAddress((candidate as any).city);
+  const candPhone = normalizePhoneNumber(candidate.phone);
+  const candDomain = getCanonicalDomain((candidate as any).websiteUrl || candidate.presence?.websiteUrl);
+  const candEmail = extractNormalizedEmail(candidate.email);
+  const candSrcUrl = normalizeUrl(candidate.sourceUrl || candidate.evidence?.sourceUrls?.[0]);
+
+  for (const t of tombstones) {
+    if (!t) continue;
+
+    // 1. Direct ID match
+    if (t.businessId && ((candidate.id && candidate.id === t.businessId) || candDetId === t.businessId)) {
+      return true;
+    }
+
+    // 2. Source ID match with compatible name
+    if (candSourceId && t.sourceId && candSourceId === t.sourceId && areEntityNamesCompatible(candName, t.normalizedName)) {
+      return true;
+    }
+
+    // 3. Dedicated business domain match
+    if (candDomain && t.canonicalDomain && candDomain === t.canonicalDomain) {
+      return true;
+    }
+
+    // 4. Verified email match with compatible name
+    if (candEmail && t.normalizedEmail && candEmail === t.normalizedEmail && areEntityNamesCompatible(candName, t.normalizedName)) {
+      return true;
+    }
+
+    // 5. Phone match with compatible name
+    if (candPhone && t.normalizedPhone && arePhoneDigitsEquivalent(candPhone, t.normalizedPhone) && areEntityNamesCompatible(candName, t.normalizedName)) {
+      return true;
+    }
+
+    // 6. Specific source URL match with compatible name
+    if (candSrcUrl && t.normalizedSourceUrl && candSrcUrl === t.normalizedSourceUrl && areEntityNamesCompatible(candName, t.normalizedName)) {
+      return true;
+    }
+
+    // 7. Same entity name + compatible location (never blocks distinct branch in another location or phone)
+    if (candName && candName.length >= 3 && t.normalizedName && candName === t.normalizedName) {
+      const conflictingPhone = candPhone && t.normalizedPhone && !arePhoneDigitsEquivalent(candPhone, t.normalizedPhone);
+      if (conflictingPhone) continue;
+
+      if (candAddr && t.normalizedAddress) {
+        if (areAddressesCompatibleWithoutConflict(candAddr, t.normalizedAddress)) {
+          return true;
+        }
+        continue;
+      }
+
+      if (!t.normalizedAddress && !candAddr) {
+        if (!t.normalizedCity || !candCity || t.normalizedCity === candCity) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+export function filterOutDeletedLeads<T extends Partial<Business>>(
+  list: T[],
+  tombstones: LeadTombstone[]
+): T[] {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  if (!Array.isArray(tombstones) || tombstones.length === 0) return list;
+  return list.filter(item => !matchesLeadTombstone(item, tombstones));
 }

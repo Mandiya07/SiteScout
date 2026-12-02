@@ -4,7 +4,7 @@ import crypto from "crypto";
 import { safeFetchUrl } from "./server/ssrfGuard";
 import { generateStaticHtml, escapeHtml } from "./src/lib/htmlGenerator";
 import { buildBusinessTruthProfile, normalizeUrl, extractDomain } from "./src/lib/businessTruth";
-import { resolveDeterministicBusinessId } from "./src/lib/businessIdentity";
+import { resolveDeterministicBusinessId, deduplicateAndIngestBusinesses } from "./src/lib/businessIdentity";
 import { assignIndustryTag } from "./src/lib/industryTagger";
 import { normalizeWebsiteSchema, extractCleanCity } from "./src/lib/websiteSchema";
 import { generateWhatsappLink, normalizePhoneNumber } from "./src/lib/formatters";
@@ -1316,13 +1316,9 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
       const queryObj = { category, city, country, keywords: isUrlKeyword ? "" : keywords };
       const relevantBizs = enrichedData.filter((b: any) => validateSearchRelevance(b, queryObj).isRelevant);
 
-      // Deduplicate by business id to ensure uniqueness in responses and frontend keys
-      const seenIds = new Set<string>();
-      const dedupedBizs = relevantBizs.filter((b: any) => {
-        if (!b.id || seenIds.has(b.id)) return false;
-        seenIds.add(b.id);
-        return true;
-      });
+      // Deduplicate canonically across source IDs, websites, phones, emails, and name+address pairs
+      const validRelevantBizs = relevantBizs.filter((b: any) => Boolean(b && b.id));
+      const dedupedBizs = deduplicateAndIngestBusinesses([], validRelevantBizs).consolidated;
 
       // List businesses with genuine published emails first, then sort by relevanceScore
       dedupedBizs.sort((a: any, b: any) => {

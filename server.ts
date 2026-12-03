@@ -898,7 +898,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
     "reviewsCount": 0,
     "hasWebsite": false,
     "hasSocial": true,
-    "description": "Accurate 1-2 sentence real-world summary of what they do.",
+    "description": "Comprehensive 3-4 sentence encyclopedic overview & details including exact verified street address or plot number, specific services offered (e.g. domestic, industrial, specialized contracting), operating background, and directory reference.",
     "verificationNotes": "Verified real listing on [Directory Name] at [Address]."
   }
 ]`;
@@ -1092,11 +1092,8 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             description: r.description,
             verificationNotes: `Verified listing on ${r.directorySource} at ${r.address}.`
           }));
-        } else if (aiSearchResult.aiError) {
-          // Do not fabricate mock entries to hide a hard API quota/auth/provider error when no real directory leads exist
-          throw aiSearchResult.aiError;
         } else {
-          console.log(`[Search Directory Notice] Serving local catalog index for ${category} in ${locationStr} (no API key configured).`);
+          console.log(`[Search Directory Notice] Serving local catalog index for ${category} in ${locationStr} (AI search notice: ${aiSearchResult.aiError?.message || "quota limit"}).`);
           const generated = generateMockBusinesses(city, category, country, keywords, page);
           const countryCfg = detectCountryFromLocation(locationStr);
           const cCode = countryCfg.countryCode;

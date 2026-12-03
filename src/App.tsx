@@ -195,7 +195,7 @@ export function loadSearchHistoryFromStorage(): SearchHistoryEntry[] {
   }
 }
 
-export function saveSearchHistoryEntry(entry: Omit<SearchHistoryEntry, 'id' | 'timestamp'>) {
+export async function saveSearchHistoryEntry(entry: Omit<SearchHistoryEntry, 'id' | 'timestamp'>, userId?: string) {
   try {
     if (typeof window === 'undefined') return;
     if (entry.category?.toLowerCase().includes('demo') || entry.city?.toLowerCase().includes('demo')) {
@@ -214,6 +214,10 @@ export function saveSearchHistoryEntry(entry: Omit<SearchHistoryEntry, 'id' | 't
     );
     const updated = [newEntry, ...filtered].slice(0, MAX_SEARCH_HISTORY);
     localStorage.setItem(SEARCH_HISTORY_STORAGE_KEY, JSON.stringify(updated));
+
+    if (db && auth.currentUser && userId && !userId.startsWith("preview_")) {
+      await setDoc(doc(db, "users", userId, "searchHistory", newEntry.id), newEntry, { merge: true });
+    }
   } catch (err) {
     console.warn("Failed to save search history:", err);
   }
@@ -506,6 +510,36 @@ export default function App() {
   // Persistent Search History State (Last 5 successful live queries)
   const [searchHistory, setSearchHistory] = useState<SearchHistoryEntry[]>(() => loadSearchHistoryFromStorage());
   const [showHistorySidebar, setShowHistorySidebar] = useState<boolean>(true);
+
+  useEffect(() => {
+    if (session && session.uid && db && auth.currentUser && !session.uid.startsWith("preview_")) {
+      (async () => {
+        try {
+          const snap = await getDocs(collection(db, "users", session.uid, "searchHistory"));
+          const remoteHistory: SearchHistoryEntry[] = [];
+          snap.forEach(docSnap => {
+            const data = docSnap.data() as SearchHistoryEntry;
+            if (data && data.category) remoteHistory.push(data);
+          });
+          if (remoteHistory.length > 0) {
+            const local = loadSearchHistoryFromStorage();
+            const mergedMap = new Map<string, SearchHistoryEntry>();
+            [...local, ...remoteHistory].forEach(item => {
+              const key = `${item.category}_${item.city}_${item.country || ''}`.toLowerCase();
+              if (!mergedMap.has(key) || new Date(item.timestamp).getTime() > new Date(mergedMap.get(key)!.timestamp).getTime()) {
+                mergedMap.set(key, item);
+              }
+            });
+            const sorted = Array.from(mergedMap.values()).sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()).slice(0, MAX_SEARCH_HISTORY);
+            setSearchHistory(sorted);
+            localStorage.setItem(SEARCH_HISTORY_STORAGE_KEY, JSON.stringify(sorted));
+          }
+        } catch (err) {
+          console.warn("[SearchHistory] Failed to sync from Firestore:", err);
+        }
+      })();
+    }
+  }, [session?.uid]);
 
   // Quick 1-click re-execution of past search queries
   const handleReRunSearch = (entry: SearchHistoryEntry) => {
@@ -1191,7 +1225,7 @@ export default function App() {
             keywords: filters.keywords,
             resultCount: resolvedBizs.length,
             source: searchSource
-          });
+          }, session?.uid);
           setSearchHistory(loadSearchHistoryFromStorage());
         }
       }

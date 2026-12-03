@@ -482,7 +482,7 @@ export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(false);
    const [showOnboarding, setShowOnboarding] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
-  const [apiNotice, setApiNotice] = useState<"sandbox_simulated" | "mock_simulated" | null>(null);
+  const [apiNotice, setApiNotice] = useState<string | null>(null);
 
   // Core business & design states
   const [businesses, setBusinesses] = useState<Business[]>([]);
@@ -1175,7 +1175,11 @@ export default function App() {
         setBusinesses(resolvedBizs);
       }
       
-      setApiNotice(null);
+      if (data?.notice) {
+        setApiNotice(data.notice);
+      } else {
+        setApiNotice(null);
+      }
 
       if (!isInitial) {
         setStats(prev => ({ ...prev, found: prev.found + (resolvedBizs.length || 0) }));
@@ -2107,6 +2111,17 @@ export default function App() {
 
       {/* Main Container Stage */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        {apiNotice && (
+          <div className="mb-6 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 flex items-center justify-between gap-3 text-xs text-amber-800 dark:text-amber-200 shadow-sm">
+            <div className="flex items-center gap-2">
+              <span className="inline-block h-2 w-2 rounded-full bg-amber-500 animate-ping" />
+              <span>{apiNotice}</span>
+            </div>
+            <button onClick={() => setApiNotice(null)} className="text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-200 font-bold px-2 py-1 cursor-pointer">
+              Dismiss
+            </button>
+          </div>
+        )}
         
         {/* Onboarding walkthrough */}
         {showOnboarding && activeTab === "dashboard" && (

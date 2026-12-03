@@ -745,13 +745,13 @@ export async function fetchDirectoryUrlLeads(
 ): Promise<any[]> {
   if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return [];
 
-  if (targetUrl.toLowerCase().includes("cic.co.sz/contractors")) {
+  if (targetUrl.toLowerCase().includes("cic.co.sz")) {
     const res = await fetchCicEswatiniContractors({
       category,
       city: locationStr.split(",")[0]?.trim() || "Mbabane",
       country: "Eswatini",
       page: 1,
-      pageSize: 20
+      pageSize: 30
     });
     return res.leads;
   }

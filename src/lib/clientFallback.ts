@@ -200,32 +200,29 @@ export function resolveEffectiveCategory(category: string = "Construction", keyw
   const cat = (category || "").toLowerCase().trim();
 
   if (!kw) return category;
+  if (/^https?:\/\//i.test(kw) || kw.includes(".")) return category;
 
-  if (kw.includes("law") || kw.includes("attorney") || kw.includes("legal") || kw.includes("lawyer")) return "Lawyers";
-  if (kw.includes("restaurant") || kw.includes("food") || kw.includes("cafe") || kw.includes("eat") || kw.includes("dining")) return "Restaurants";
-  if (kw.includes("salon") || kw.includes("hair") || kw.includes("beauty") || kw.includes("spa") || kw.includes("barber")) return "Salons";
-  if (kw.includes("car") || kw.includes("auto") || kw.includes("vehicle") || kw.includes("dealership") || kw.includes("mechanic")) return "Car Dealerships";
-  if (kw.includes("construct") || kw.includes("build") || kw.includes("engineer") || kw.includes("contractor") || kw.includes("plumb")) return "Construction";
-  if (kw.includes("account") || kw.includes("tax") || kw.includes("audit") || kw.includes("bookkeep")) return "Accountants";
-  if (kw.includes("real estate") || kw.includes("property") || kw.includes("realtor") || kw.includes("estate")) return "Real Estate";
-  if (kw.includes("tour") || kw.includes("safari") || kw.includes("travel") || kw.includes("hotel")) return "Tour Operators";
-  if (kw.includes("school") || kw.includes("academy") || kw.includes("education") || kw.includes("college")) return "Schools";
-  if (kw.includes("clinic") || kw.includes("medical") || kw.includes("doctor") || kw.includes("health") || kw.includes("dental")) return "Medical Practices";
-  if (kw.includes("retail") || kw.includes("shop") || kw.includes("store") || kw.includes("boutique")) return "Retailers";
-  if (kw.includes("clean") || kw.includes("janitor") || kw.includes("laundry")) return "Cleaning Companies";
-  if (kw.includes("security") || kw.includes("guard") || kw.includes("alarm")) return "Security Companies";
-  if (kw.includes("funeral") || kw.includes("burial") || kw.includes("mortuary")) return "Funeral Businesses";
-  if (kw.includes("cater")) return "Caterers";
-  if (kw.includes("photo") || kw.includes("camera") || kw.includes("studio")) return "Photographers";
-  if (kw.includes("design") || kw.includes("graphic")) return "Graphic Designers";
-  if (kw.includes("print") || kw.includes("press")) return "Printers";
-  if (kw.includes("sign") || kw.includes("billboard")) return "Sign Companies";
-  if (kw.includes("social") || kw.includes("marketing") || kw.includes("agency")) return "Marketing Agencies";
-  if (kw.includes("it") || kw.includes("tech") || kw.includes("computer") || kw.includes("network")) return "IT Technicians";
-
-  if (cat === "construction" && kw.length > 2) {
-    return keywords;
-  }
+  if (/\b(law|attorney|legal|lawyer)\b/.test(kw)) return "Lawyers";
+  if (/\b(restaurant|food|cafe|eat|dining)\b/.test(kw)) return "Restaurants";
+  if (/\b(salon|hair|beauty|spa|barber)\b/.test(kw)) return "Salons";
+  if (/\b(car|auto|vehicle|dealership|mechanic)\b/.test(kw)) return "Car Dealerships";
+  if (/\b(construct|build|engineer|contractor|plumb)\b/.test(kw)) return "Construction";
+  if (/\b(account|tax|audit|bookkeep)\b/.test(kw)) return "Accountants";
+  if (/\b(real estate|property|realtor|estate)\b/.test(kw)) return "Real Estate";
+  if (/\b(tour|safari|travel|hotel)\b/.test(kw)) return "Tour Operators";
+  if (/\b(school|academy|education|college)\b/.test(kw)) return "Schools";
+  if (/\b(clinic|medical|doctor|health|dental)\b/.test(kw)) return "Medical Practices";
+  if (/\b(retail|shop|store|boutique)\b/.test(kw)) return "Retailers";
+  if (/\b(clean|janitor|laundry)\b/.test(kw)) return "Cleaning Companies";
+  if (/\b(security|guard|alarm)\b/.test(kw)) return "Security Companies";
+  if (/\b(funeral|burial|mortuary)\b/.test(kw)) return "Funeral Businesses";
+  if (/\b(cater)\b/.test(kw)) return "Caterers";
+  if (/\b(photo|camera|studio)\b/.test(kw)) return "Photographers";
+  if (/\b(design|graphic)\b/.test(kw)) return "Graphic Designers";
+  if (/\b(print|press)\b/.test(kw)) return "Printers";
+  if (/\b(sign|billboard)\b/.test(kw)) return "Sign Companies";
+  if (/\b(social|marketing|agency)\b/.test(kw)) return "Marketing Agencies";
+  if (/\b(it|tech|computer|network)\b/.test(kw)) return "IT Technicians";
 
   return category;
 }

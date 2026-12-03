@@ -10,6 +10,15 @@ import {
   validateAndFormatPhone,
   extractAllFormattedPhones
 } from "../../src/lib/authenticDirectory";
+import { SocialProfiles } from "../../src/types";
+import {
+  classifySocialUrl,
+  extractSocialProfilesFromOsmTags,
+  extractSocialProfilesFromUrls,
+  getSocialProfilesForBusiness,
+  hasAnySocialProfile,
+  mergeSocialProfiles
+} from "../../src/lib/socialProfiles";
 
 export const CIC_DIRECTORY_PAGE_URL = "https://www.cic.co.sz/contractors/contractors-directory/";
 export const CIC_DIRECTORY_API_URL = "https://www.cic.co.sz/evalidator/api/getdata";
@@ -408,12 +417,13 @@ function collectJsonLdContacts(
   locationStr: string,
   addEmail: (raw: string) => void,
   phonesSet: Set<string>,
-  websiteSet: Set<string>
+  websiteSet: Set<string>,
+  socialSet?: Set<string>
 ): void {
   if (!node || typeof node !== "object") return;
   if (Array.isArray(node)) {
     for (const item of node) {
-      collectJsonLdContacts(item, locationStr, addEmail, phonesSet, websiteSet);
+      collectJsonLdContacts(item, locationStr, addEmail, phonesSet, websiteSet, socialSet);
     }
     return;
   }
@@ -438,18 +448,35 @@ function collectJsonLdContacts(
     for (const t of node.telephone) addTel(t);
   }
 
+  const addSameAs = (rawUrl: any) => {
+    if (typeof rawUrl !== "string" || !rawUrl.trim()) return;
+    const classified = classifySocialUrl(rawUrl);
+    if (classified && socialSet) {
+      socialSet.add(classified.url);
+    }
+  };
+  if (typeof node.sameAs === "string") addSameAs(node.sameAs);
+  if (Array.isArray(node.sameAs)) {
+    for (const sa of node.sameAs) addSameAs(sa);
+  }
+
   if (typeof node.url === "string" && /^https?:\/\//i.test(node.url)) {
-    try {
-      websiteSet.add(new URL(node.url).origin);
-    } catch {
-      // ignore
+    const socialHit = classifySocialUrl(node.url);
+    if (socialHit && socialSet) {
+      socialSet.add(socialHit.url);
+    } else {
+      try {
+        websiteSet.add(new URL(node.url).origin);
+      } catch {
+        // ignore
+      }
     }
   }
 
   for (const [key, val] of Object.entries(node)) {
     if (key === "faxNumber") continue;
     if (val && typeof val === "object") {
-      collectJsonLdContacts(val, locationStr, addEmail, phonesSet, websiteSet);
+      collectJsonLdContacts(val, locationStr, addEmail, phonesSet, websiteSet, socialSet);
     }
   }
 }
@@ -529,10 +556,11 @@ export function extractContactsFromHtml(
   emails: string[];
   phones: string[];
   socialUrls: string[];
+  socialProfiles: SocialProfiles;
   websiteUrls: string[];
 } {
   if (!html || typeof html !== "string") {
-    return { emails: [], phones: [], socialUrls: [], websiteUrls: [] };
+    return { emails: [], phones: [], socialUrls: [], socialProfiles: {}, websiteUrls: [] };
   }
 
   let scopedHtml = html;
@@ -571,6 +599,14 @@ export function extractContactsFromHtml(
     }
   };
 
+  const addSocial = (raw: string) => {
+    const decoded = decodeHtmlEntities(raw || "");
+    const classified = classifySocialUrl(decoded);
+    if (classified) {
+      socialSet.add(classified.url);
+    }
+  };
+
   // 1. Cloudflare data-cfemail attributes
   for (const m of scopedHtml.matchAll(/data-cfemail=["']([0-9a-fA-F]+)["']/gi)) {
     addEmail(decodeCloudflareEmail(m[1]));
@@ -585,17 +621,20 @@ export function extractContactsFromHtml(
     }
   }
 
-  // 3. JSON-LD schema.org structured data (nested @graph / contactPoint / telephone / email)
+  // 3. JSON-LD schema.org structured data (nested @graph / contactPoint / telephone / email / sameAs)
   const jsonLdRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   for (const m of scopedHtml.matchAll(jsonLdRegex)) {
     const rawJson = m[1].trim();
     if (!rawJson) continue;
     try {
       const parsed = JSON.parse(rawJson);
-      collectJsonLdContacts(parsed, locationStr, addEmail, phonesSet, websiteSet);
+      collectJsonLdContacts(parsed, locationStr, addEmail, phonesSet, websiteSet, socialSet);
     } catch {
       for (const ef of rawJson.matchAll(/"email"\s*:\s*"([^"]+)"/gi)) addEmail(ef[1]);
       for (const tf of rawJson.matchAll(/"telephone"\s*:\s*"([^"]+)"/gi)) addPhone(tf[1]);
+      for (const sf of rawJson.matchAll(/https?:\/\/(?:www\.|m\.|mobile\.|web\.)?(?:facebook\.com|fb\.com|fb\.me|x\.com|twitter\.com|tiktok\.com|instagram\.com|instagr\.am|linkedin\.com|youtube\.com)\/[^\s"'<>\\]+/gi)) {
+        addSocial(sf[0]);
+      }
     }
   }
 
@@ -637,10 +676,13 @@ export function extractContactsFromHtml(
     addPhone(m[1]);
   }
 
-  // 8. Social profile URLs
-  const socialRegex = /https?:\/\/(?:www\.)?(?:facebook\.com|instagram\.com|linkedin\.com)\/[^\s"'<>]+/gi;
+  // 8. Social profile URLs (Facebook, X/Twitter, TikTok, Instagram, LinkedIn, YouTube)
+  const socialRegex = /(?:https?:)?\/\/(?:www\.|m\.|mobile\.|web\.)?(?:facebook\.com|fb\.com|fb\.me|x\.com|twitter\.com|tiktok\.com|instagram\.com|instagr\.am|linkedin\.com|youtube\.com|youtu\.be)\/[^\s"'<>\\]+/gi;
   for (const m of scopedHtml.matchAll(socialRegex)) {
-    socialSet.add(m[0].replace(/[),.;]+$/, ""));
+    addSocial(m[0]);
+  }
+  for (const m of scopedHtml.matchAll(/href=["']([^"']+)["']/gi)) {
+    addSocial(m[1]);
   }
 
   // 9. Candidate external website links on directory pages
@@ -653,16 +695,21 @@ export function extractContactsFromHtml(
   })();
   for (const m of scopedHtml.matchAll(/href=["'](https?:\/\/[^"']+)["']/gi)) {
     try {
-      const u = new URL(decodeHtmlEntities(m[1]));
+      const decodedUrl = decodeHtmlEntities(m[1]);
+      if (classifySocialUrl(decodedUrl)) continue;
+      const u = new URL(decodedUrl);
       const h = u.hostname.toLowerCase();
       if (
         h !== baseHost &&
         !h.includes("facebook.com") &&
+        !h.includes("fb.com") &&
         !h.includes("instagram.com") &&
         !h.includes("linkedin.com") &&
         !h.includes("twitter.com") &&
         !h.includes("x.com") &&
+        !h.includes("tiktok.com") &&
         !h.includes("youtube.com") &&
+        !h.includes("youtu.be") &&
         !h.includes("google.com") &&
         !h.includes("openstreetmap.org") &&
         !h.includes("w3.org") &&
@@ -675,10 +722,14 @@ export function extractContactsFromHtml(
     }
   }
 
+  const socialUrls = Array.from(socialSet);
+  const socialProfiles = extractSocialProfilesFromUrls(socialUrls);
+
   return {
     emails: Array.from(emailsSet),
     phones: Array.from(phonesSet),
-    socialUrls: Array.from(socialSet),
+    socialUrls,
+    socialProfiles,
     websiteUrls: Array.from(websiteSet)
   };
 }
@@ -737,11 +788,17 @@ export async function fetchDirectoryUrlLeads(
       if (Array.isArray(item["@graph"])) {
         item["@graph"].forEach(processLdNode);
       }
-      if (item.name && (item.email || item.telephone || item.contactPoint || item.url)) {
+      if (item.name && (item.email || item.telephone || item.contactPoint || item.url || item.sameAs)) {
         const cp = Array.isArray(item.contactPoint) ? item.contactPoint[0] : item.contactPoint;
         const cleanEmail = sanitizeAuthenticEmail(item.email || cp?.email, item.name) || null;
         const phone = validateAndFormatPhone(item.telephone || cp?.telephone, locationStr).formattedPhone;
-        if (cleanEmail || phone !== "Unlisted" || item.url) {
+        const rawSocialCandidates = [
+          ...(Array.isArray(item.sameAs) ? item.sameAs : typeof item.sameAs === "string" ? [item.sameAs] : []),
+          ...(typeof item.url === "string" ? [item.url] : [])
+        ];
+        const socialProfiles = extractSocialProfilesFromUrls(rawSocialCandidates);
+        const hasSoc = hasAnySocialProfile(socialProfiles);
+        if (cleanEmail || phone !== "Unlisted" || item.url || hasSoc) {
           pushCandidate({
             name: String(item.name).trim(),
             category,
@@ -750,13 +807,14 @@ export async function fetchDirectoryUrlLeads(
               : (item.address?.streetAddress || item.address?.addressLocality || locationStr),
             phone,
             email: cleanEmail,
-            websiteUrl: typeof item.url === "string" ? item.url : null,
+            websiteUrl: typeof item.url === "string" && !classifySocialUrl(item.url) ? item.url : null,
             sourceUrl: fetchRes.finalUrl,
             directorySource: hostName,
             rating: Number(item.aggregateRating?.ratingValue) || 0,
             reviewsCount: Number(item.aggregateRating?.reviewCount) || 0,
-            hasWebsite: Boolean(item.url),
-            hasSocial: false,
+            hasWebsite: Boolean(item.url && !classifySocialUrl(item.url)),
+            hasSocial: hasSoc,
+            socialProfiles: hasSoc ? socialProfiles : undefined,
             description: item.description || `${item.name} listed on ${hostName}.`,
             verificationNotes: `Extracted structured listing from ${fetchRes.finalUrl}`
           });
@@ -787,7 +845,13 @@ export async function fetchDirectoryUrlLeads(
       if (/^(home|about|contact|menu|search|login|register|next|prev|read more|view|website)$/i.test(candidateName)) continue;
 
       const blockContacts = extractContactsFromHtml(blockHtml, fetchRes.finalUrl, candidateName, locationStr);
-      if (blockContacts.emails.length === 0 && blockContacts.phones.length === 0 && blockContacts.websiteUrls.length === 0) {
+      const hasSoc = hasAnySocialProfile(blockContacts.socialProfiles);
+      if (
+        blockContacts.emails.length === 0 &&
+        blockContacts.phones.length === 0 &&
+        blockContacts.websiteUrls.length === 0 &&
+        !hasSoc
+      ) {
         continue;
       }
 
@@ -804,7 +868,8 @@ export async function fetchDirectoryUrlLeads(
         rating: 0,
         reviewsCount: 0,
         hasWebsite: blockContacts.websiteUrls.length > 0,
-        hasSocial: blockContacts.socialUrls.length > 0,
+        hasSocial: hasSoc || blockContacts.socialUrls.length > 0,
+        socialProfiles: hasSoc ? blockContacts.socialProfiles : undefined,
         description: `${candidateName} (${category}) listed in ${hostName}.`,
         verificationNotes: `Extracted directory card contacts from ${fetchRes.finalUrl}`
       });
@@ -843,7 +908,7 @@ function getOsmSearchTermsForCategory(category: string = ""): string[] {
   if (cat.includes("salon") || cat.includes("spa") || cat.includes("barber")) return ["hair salon", "beauty salon"];
   if (cat.includes("car dealer") || cat.includes("auto sales")) return ["car dealership", "car dealer"];
   if (cat.includes("mechanic") || cat.includes("auto repair")) return ["auto repair", "car repair"];
-  if (cat.includes("lawyer") || cat.includes("legal") || cat.includes("attorney")) return ["law firm", "lawyer"];
+  if (cat.includes("lawyer") || cat.includes("legal") || cat.includes("attorney")) return ["law firm", "solicitor"];
   if (cat.includes("accountant") || cat.includes("tax") || cat.includes("audit")) return ["accountant", "accounting"];
   if (cat.includes("real estate") || cat.includes("property")) return ["real estate", "estate agent"];
   if (cat.includes("medical") || cat.includes("clinic") || cat.includes("dental") || cat.includes("doctor")) {
@@ -1072,6 +1137,7 @@ export async function fetchGlobalOsmBusinesses(params: {
       sourceUrl: string;
       osmRef: string;
       hasSocial?: boolean;
+      socialProfiles?: SocialProfiles;
       description?: string;
     }) => {
       const name = (candidate.name || "").trim();
@@ -1094,14 +1160,18 @@ export async function fetchGlobalOsmBusinesses(params: {
         "Unlisted";
 
       const rawWeb = (candidate.rawWebsite || "").trim();
-      const websiteUrl = /^https?:\/\//i.test(rawWeb)
+      const websiteCandidate = /^https?:\/\//i.test(rawWeb)
         ? rawWeb
         : (/^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(rawWeb) ? `https://${rawWeb}` : null);
+      const socialFromWebsite = extractSocialProfilesFromUrls([websiteCandidate]);
+      const mergedSocial = mergeSocialProfiles(candidate.socialProfiles, socialFromWebsite);
+      const websiteUrl = websiteCandidate && !classifySocialUrl(websiteCandidate) ? websiteCandidate : null;
 
       let contactScore = 0;
       if (email) contactScore += 45;
       if (primaryPhone !== "Unlisted") contactScore += 25;
       if (websiteUrl) contactScore += 15;
+      if (hasAnySocialProfile(mergedSocial)) contactScore += 5;
 
       formatted.push({
         score: contactScore,
@@ -1119,7 +1189,8 @@ export async function fetchGlobalOsmBusinesses(params: {
           rating: 0,
           reviewsCount: 0,
           hasWebsite: Boolean(websiteUrl),
-          hasSocial: Boolean(candidate.hasSocial),
+          hasSocial: Boolean(candidate.hasSocial || hasAnySocialProfile(mergedSocial)),
+          socialProfiles: mergedSocial,
           description: candidate.description || `${name} (${category}) in ${address}.`,
           verificationNotes: `Verified OpenStreetMap geographic business record (${candidate.osmRef}).`
         }
@@ -1143,11 +1214,14 @@ export async function fetchGlobalOsmBusinesses(params: {
       return Array.isArray(rows) ? rows : [];
     };
 
-    // Query B: Photon Komoot OSM Search with lat/lon bias
+    // Query B: Photon Komoot OSM Search strictly bounded to the resolved city bbox
     const runPhotonPoiQuery = async (term: string) => {
       const bias = geo ? `&lat=${geo.lat.toFixed(4)}&lon=${geo.lon.toFixed(4)}` : "";
+      const bboxParam = geo
+        ? `&bbox=${(geo.lon - 0.22).toFixed(4)},${(geo.lat - 0.16).toFixed(4)},${(geo.lon + 0.22).toFixed(4)},${(geo.lat + 0.16).toFixed(4)}`
+        : "";
       const qStr = geo ? term : `${term} ${locationQuery}`;
-      const url = `https://photon.komoot.io/api/?limit=25${bias}&q=${encodeURIComponent(qStr)}`;
+      const url = `https://photon.komoot.io/api/?limit=25${bboxParam}${bias}&q=${encodeURIComponent(qStr)}`;
       const res = await safeFetchUrl(url, {
         maxRedirects: 2,
         timeoutMs: 3200,
@@ -1162,8 +1236,11 @@ export async function fetchGlobalOsmBusinesses(params: {
     // Query C: Fast Overpass Mirror Race (best-effort extra tag richness, capped at 3.2s so busy mirrors never stall Vercel)
     const runOverpassMirrorRace = async () => {
       if (!geo) return [];
-      const [south, west, north, east] = geo.bbox;
-      const bboxStr = `${south.toFixed(4)},${west.toFixed(4)},${north.toFixed(4)},${east.toFixed(4)}`;
+      const ovSouth = Math.max(geo.bbox[0], geo.lat - 0.08);
+      const ovWest = Math.max(geo.bbox[1], geo.lon - 0.08);
+      const ovNorth = Math.min(geo.bbox[2], geo.lat + 0.08);
+      const ovEast = Math.min(geo.bbox[3], geo.lon + 0.08);
+      const bboxStr = `${ovSouth.toFixed(4)},${ovWest.toFixed(4)},${ovNorth.toFixed(4)},${ovEast.toFixed(4)}`;
       const tagSelectors = getOverpassTagQueriesForCategory(category);
       const unions = tagSelectors
         .slice(0, 2)
@@ -1173,6 +1250,7 @@ export async function fetchGlobalOsmBusinesses(params: {
       const mirrors = [
         "https://overpass-api.de/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
+        "https://overpass.private.coffee/api/interpreter",
         "https://lz4.overpass-api.de/api/interpreter"
       ];
 
@@ -1197,12 +1275,14 @@ export async function fetchGlobalOsmBusinesses(params: {
       }
     };
 
-    const [nomPrimary, nomSecondary, photonHits, overpassElements] = await Promise.all([
+    const [nomPrimary, nomSecondary, photonPrimaryHits, photonSecondaryHits, overpassElements] = await Promise.all([
       runNominatimPoiQuery(primaryTerm).catch(() => []),
       secondaryTerm && !cleanKeywords ? runNominatimPoiQuery(secondaryTerm).catch(() => []) : Promise.resolve([]),
       runPhotonPoiQuery(primaryTerm).catch(() => []),
+      secondaryTerm && !cleanKeywords ? runPhotonPoiQuery(secondaryTerm).catch(() => []) : Promise.resolve([]),
       runOverpassMirrorRace().catch(() => [])
     ]);
+    const photonHits = [...photonPrimaryHits, ...photonSecondaryHits];
 
     // 1. Ingest Overpass elements (richest contact tags when mirrors respond)
     for (const el of overpassElements) {
@@ -1220,6 +1300,7 @@ export async function fetchGlobalOsmBusinesses(params: {
         const hay = `${name} ${address} ${tags.cuisine || ""} ${tags.description || ""} ${tags.shop || ""} ${tags.office || ""} ${tags.amenity || ""}`.toLowerCase();
         if (!hay.includes(cleanKeywords.toLowerCase())) continue;
       }
+      const osmSocial = extractSocialProfilesFromOsmTags(tags);
       pushOsmLead({
         name,
         address,
@@ -1228,7 +1309,8 @@ export async function fetchGlobalOsmBusinesses(params: {
         rawWebsite: tags.website || tags["contact:website"] || tags.url || "",
         sourceUrl: `https://www.openstreetmap.org/${el.type || "node"}/${el.id}`,
         osmRef: `osm_${el.type || "node"}_${el.id}`,
-        hasSocial: Boolean(tags["contact:facebook"] || tags["contact:instagram"] || tags.facebook),
+        hasSocial: hasAnySocialProfile(osmSocial),
+        socialProfiles: osmSocial,
         description: tags.description
       });
     }
@@ -1244,6 +1326,7 @@ export async function fetchGlobalOsmBusinesses(params: {
         if (Math.abs(itemLat - geo.lat) > 0.55 || Math.abs(itemLon - geo.lon) > 0.55) continue;
       }
       const tags = item?.extratags || {};
+      const osmSocial = extractSocialProfilesFromOsmTags(tags);
       const addrParts = [
         [addrObj.house_number, addrObj.road].filter(Boolean).join(" "),
         addrObj.suburb || addrObj.neighbourhood,
@@ -1259,7 +1342,8 @@ export async function fetchGlobalOsmBusinesses(params: {
         rawWebsite: tags.website || tags["contact:website"] || tags.url || "",
         sourceUrl: `https://www.openstreetmap.org/${item.osm_type || "node"}/${item.osm_id || item.place_id}`,
         osmRef: `osm_${item.osm_type || "node"}_${item.osm_id || item.place_id}`,
-        hasSocial: Boolean(tags["contact:facebook"] || tags["contact:instagram"]),
+        hasSocial: hasAnySocialProfile(osmSocial),
+        socialProfiles: osmSocial,
         description: `${name} (${item.type || category}) located at ${address}.`
       });
     }
@@ -1417,10 +1501,23 @@ function parseJsonObjectArray(text: string): any[] {
   return [];
 }
 
+export function computeDeepLookupStageBudgets(
+  totalBudgetMs: number,
+  aiAvailable: boolean
+): { preAiWindowMs: number; aiReserveMs: number } {
+  const safeTotal = Math.max(3000, totalBudgetMs);
+  if (!aiAvailable) {
+    return { preAiWindowMs: safeTotal, aiReserveMs: 0 };
+  }
+  const aiReserveMs = Math.min(18000, Math.max(8000, Math.floor(safeTotal * 0.52)));
+  const preAiWindowMs = Math.max(2500, safeTotal - aiReserveMs);
+  return { preAiWindowMs, aiReserveMs };
+}
+
 /**
  * Conducts a deep, multi-stage contact lookup across ALL categories and global locations:
- * 1) Live registry cross-reference (CIC Eswatini where applicable)
- * 2) Direct homepage + dynamically discovered Contact/Impressum/About/Legal link scraping & JSON-LD extraction
+ * 1) Live registry cross-reference (CIC Eswatini where applicable) + OSM entity extratag lookup
+ * 2) Direct SSRF-safe scraping of homepage + dynamically discovered Contact/Impressum/About/Legal links & JSON-LD extraction
  * 3) Parallel industry- and location-aware Gemini Google Search contact investigation + grounded URL scrape follow-up
  */
 export async function deepLookupContactsForBusinesses(
@@ -1439,13 +1536,23 @@ export async function deepLookupContactsForBusinesses(
   emailsDiscovered: number;
   phonesDiscovered: number;
   websitesDiscovered: number;
+  socialProfilesDiscovered: number;
 }> {
   if (!Array.isArray(businesses) || businesses.length === 0) {
-    return { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+    return {
+      businesses: [],
+      emailsDiscovered: 0,
+      phonesDiscovered: 0,
+      websitesDiscovered: 0,
+      socialProfilesDiscovered: 0
+    };
   }
 
   const startTime = Date.now();
-  const budgetMs = options.timeoutBudgetMs ?? (process.env.VERCEL ? 15000 : 32000);
+  const budgetMs = options.timeoutBudgetMs ?? (process.env.VERCEL ? 20000 : 32000);
+  const aiAvailable = isApiKeyConfigured() && !isGeminiQuotaCoolingDown();
+  const stageBudgets = computeDeepLookupStageBudgets(budgetMs, aiAvailable);
+  const preAiDeadline = startTime + stageBudgets.preAiWindowMs;
   const locationStr = [options.city, options.country].filter(Boolean).join(", ") || "Local Area";
   const maxWebScrapes = options.maxWebScrapes ?? 16;
   const maxAiLookups = options.maxAiLookups ?? 12;
@@ -1458,10 +1565,19 @@ export async function deepLookupContactsForBusinesses(
   let emailsDiscovered = 0;
   let phonesDiscovered = 0;
   let websitesDiscovered = 0;
+  let socialProfilesDiscovered = 0;
 
   const applyDiscoveredContact = (
     biz: any,
-    found: { email?: string | null; phone?: string | null; websiteUrl?: string | null; sourceUrl?: string | null; methodNote: string }
+    found: {
+      email?: string | null;
+      phone?: string | null;
+      websiteUrl?: string | null;
+      socialProfiles?: SocialProfiles | null;
+      socialUrls?: string[];
+      sourceUrl?: string | null;
+      methodNote: string;
+    }
   ) => {
     const bizLocation = `${biz.address || ""} ${locationStr}`.trim();
     let changed = false;
@@ -1488,22 +1604,58 @@ export async function deepLookupContactsForBusinesses(
     }
 
     if ((!biz.websiteUrl || biz.websiteUrl === "null") && found.websiteUrl && /^https?:\/\//i.test(found.websiteUrl)) {
-      biz.websiteUrl = found.websiteUrl.trim();
-      if (biz.presence && !biz.presence.websiteUrl) {
-        biz.presence = { ...biz.presence, websiteUrl: biz.websiteUrl };
+      if (!classifySocialUrl(found.websiteUrl)) {
+        biz.websiteUrl = found.websiteUrl.trim();
+        if (biz.presence && !biz.presence.websiteUrl) {
+          biz.presence = { ...biz.presence, websiteUrl: biz.websiteUrl };
+        }
+        websitesDiscovered++;
+        changed = true;
       }
-      websitesDiscovered++;
-      changed = true;
     }
 
+    const fromUrls = found.socialUrls ? extractSocialProfilesFromUrls(found.socialUrls) : undefined;
+    const fromSource = extractSocialProfilesFromUrls([found.websiteUrl, found.sourceUrl]);
+    const incomingSocial = mergeSocialProfiles(mergeSocialProfiles(found.socialProfiles, fromUrls), fromSource);
+    if (incomingSocial && hasAnySocialProfile(incomingSocial)) {
+      const prevSocial = getSocialProfilesForBusiness(biz);
+      const nextSocial = mergeSocialProfiles(prevSocial, incomingSocial) || {};
+      let addedSocial = 0;
+      for (const k of ["facebook", "twitter", "tiktok", "instagram", "linkedin", "youtube"] as const) {
+        if (!prevSocial[k] && nextSocial[k]) {
+          addedSocial++;
+        }
+      }
+      if (addedSocial > 0) {
+        socialProfilesDiscovered += addedSocial;
+        changed = true;
+      }
+      biz.socialProfiles = nextSocial;
+      biz.hasSocial = true;
+      biz.presence = {
+        ...(biz.presence || {}),
+        socialProfiles: nextSocial,
+        ...(nextSocial.facebook ? { facebookStatus: "active" } : {}),
+        ...(nextSocial.instagram ? { instagramStatus: "active" } : {}),
+        ...(biz.presence?.deficits ? { deficits: { ...biz.presence.deficits, noSocialMedia: false } } : {})
+      };
+    }
+
+    const currentSocial = getSocialProfilesForBusiness(biz);
     const activeSource = found.sourceUrl || found.websiteUrl || biz.sourceUrl;
     if (changed && activeSource) {
       if (!biz.sourceUrl) biz.sourceUrl = activeSource;
-      const alreadyCited = biz.evidenceList.some((e: any) => (e.url || e.sourceUrl) === activeSource && (e.supports || []).includes("email"));
+      const alreadyCited = biz.evidenceList.some(
+        (e: any) => (e.url || e.sourceUrl) === activeSource && (e.supports || []).includes("email")
+      );
       if (!alreadyCited) {
         biz.evidenceList.push({
           id: `ev_deep_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-          sourceType: activeSource.includes("cic.co.sz") ? "BUSINESS_DIRECTORY" : "BUSINESS_WEBSITE",
+          sourceType: activeSource.includes("cic.co.sz")
+            ? "BUSINESS_DIRECTORY"
+            : classifySocialUrl(activeSource)
+            ? "SOCIAL_PROFILE"
+            : "BUSINESS_WEBSITE",
           url: activeSource,
           sourceUrl: activeSource,
           title: `${biz.name} - ${found.methodNote}`,
@@ -1511,7 +1663,8 @@ export async function deepLookupContactsForBusinesses(
           supports: [
             ...(biz.email ? ["email"] : []),
             ...(biz.phone && biz.phone !== "Unlisted" ? ["phone"] : []),
-            ...(biz.websiteUrl ? ["website"] : [])
+            ...(biz.websiteUrl ? ["website"] : []),
+            ...(hasAnySocialProfile(currentSocial) ? ["socialLinks"] : [])
           ],
           associationMethod: "ENTITY_MATCH",
           confidence: 0.85
@@ -1565,20 +1718,30 @@ export async function deepLookupContactsForBusinesses(
     }
   }
 
-  // STEP 1B: Fast Nominatim Entity Lookup for leads missing websiteUrl + email/phone (enables Step 2 HTML scraping globally!)
+  // STEP 1B: Fast Nominatim Entity Lookup for leads missing websiteUrl, email/phone, or social pages
   const osmEntityTargets = working
-    .filter((b) => (!b.websiteUrl || b.websiteUrl === "null") && (!b.email || !b.phone || b.phone === "Unlisted"))
+    .filter((b) => {
+      const missingContact = !b.email || !b.phone || b.phone === "Unlisted";
+      const missingWeb = !b.websiteUrl || b.websiteUrl === "null";
+      const missingSocial = !hasAnySocialProfile(getSocialProfilesForBusiness(b));
+      return (missingWeb && missingContact) || (missingWeb && missingSocial);
+    })
+    .sort((a, b) => {
+      const aMissing = (!a.email || !a.phone || a.phone === "Unlisted") ? 0 : 1;
+      const bMissing = (!b.email || !b.phone || b.phone === "Unlisted") ? 0 : 1;
+      return aMissing - bMissing;
+    })
     .slice(0, process.env.VERCEL ? 5 : 8);
 
-  if (osmEntityTargets.length > 0 && Date.now() - startTime < budgetMs - 2500) {
-    await runWithConcurrency(osmEntityTargets, 4, async (biz) => {
-      if (Date.now() - startTime > budgetMs - 2000) return;
+  if (osmEntityTargets.length > 0 && Date.now() < preAiDeadline - 1200) {
+    await runWithConcurrency(osmEntityTargets, 2, async (biz) => {
+      if (Date.now() > preAiDeadline - 800) return;
       const locHint = (biz.address || locationStr || "").split(",").slice(-2).join(",").trim();
       const q = `${biz.name} ${locHint}`.trim();
       try {
         const nomRes = await safeFetchUrl(
           `https://nominatim.openstreetmap.org/search?format=jsonv2&extratags=1&limit=2&q=${encodeURIComponent(q)}`,
-          { maxRedirects: 2, timeoutMs: 2400, maxResponseBodyBytes: 128 * 1024, headers: OSM_REQUEST_HEADERS }
+          { maxRedirects: 2, timeoutMs: 2200, maxResponseBodyBytes: 128 * 1024, headers: OSM_REQUEST_HEADERS }
         );
         if (!nomRes.ok || !nomRes.html) return;
         const hits = JSON.parse(nomRes.html);
@@ -1592,13 +1755,15 @@ export async function deepLookupContactsForBusinesses(
         const hitWeb = tags.website || tags["contact:website"] || tags.url;
         const hitEmail = tags.email || tags["contact:email"];
         const hitPhone = tags.phone || tags["contact:phone"] || tags["contact:mobile"] || tags.mobile;
-        if (hitWeb || hitEmail || hitPhone) {
+        const hitSocial = extractSocialProfilesFromOsmTags(tags);
+        if (hitWeb || hitEmail || hitPhone || hasAnySocialProfile(hitSocial)) {
           applyDiscoveredContact(biz, {
             email: hitEmail || null,
             phone: hitPhone || null,
             websiteUrl: hitWeb && /^https?:\/\//i.test(hitWeb) ? hitWeb : null,
+            socialProfiles: hitSocial,
             sourceUrl: `https://www.openstreetmap.org/${bestHit.osm_type || "node"}/${bestHit.osm_id || bestHit.place_id}`,
-            methodNote: "OpenStreetMap Entity Contact Lookup"
+            methodNote: "OpenStreetMap Entity Contact & Social Lookup"
           });
         }
       } catch {
@@ -1607,18 +1772,38 @@ export async function deepLookupContactsForBusinesses(
     });
   }
 
+  const isNonScrapeableRegistryUrl = (url?: string | null) => {
+    if (!url || typeof url !== "string") return true;
+    const lower = url.toLowerCase();
+    return lower.includes("cic.co.sz/contractors") || lower.includes("openstreetmap.org/");
+  };
+
   // STEP 2: Direct SSRF-safe scraping of homepage + dynamically discovered navigation contact links + sourceUrl + matching groundingUrls
   const scrapeTargets = working
-    .filter((b) => (!b.email || !b.phone || b.phone === "Unlisted") && (b.websiteUrl || b.sourceUrl || (options.groundingUrls && options.groundingUrls.length > 0)))
+    .filter((b) => {
+      const needsContact = !b.email || !String(b.email).includes("@") || !b.phone || b.phone === "Unlisted";
+      const needsSocial = !hasAnySocialProfile(getSocialProfilesForBusiness(b));
+      const hasScrapeableSource = Boolean(
+        (b.websiteUrl && b.websiteUrl !== "null") ||
+        (b.sourceUrl && !isNonScrapeableRegistryUrl(b.sourceUrl)) ||
+        (options.groundingUrls && options.groundingUrls.some((g) => urlMatchesBusiness(g, b.name || "")))
+      );
+      return (needsContact || needsSocial) && hasScrapeableSource;
+    })
+    .sort((a, b) => {
+      const aNeedsContact = (!a.email || !String(a.email).includes("@") || !a.phone || a.phone === "Unlisted") ? 0 : 1;
+      const bNeedsContact = (!b.email || !String(b.email).includes("@") || !b.phone || b.phone === "Unlisted") ? 0 : 1;
+      return aNeedsContact - bNeedsContact;
+    })
     .slice(0, maxWebScrapes);
 
   const scrapeConcurrency = process.env.VERCEL ? 6 : 4;
-  const scrapeTimeoutMs = process.env.VERCEL ? 2600 : 4500;
+  const scrapeTimeoutMs = process.env.VERCEL ? 2500 : 4500;
   const maxPagesPerTarget = process.env.VERCEL ? 3 : 5;
 
-  if (scrapeTargets.length > 0 && Date.now() - startTime < budgetMs - 1200) {
+  if (scrapeTargets.length > 0 && Date.now() < preAiDeadline - 500) {
     await runWithConcurrency(scrapeTargets, scrapeConcurrency, async (biz) => {
-      if (Date.now() - startTime > budgetMs - 800) return;
+      if (Date.now() > preAiDeadline - 350) return;
 
       const bizLocation = `${biz.address || ""} ${locationStr}`.trim();
       const rawWeb = biz.websiteUrl && biz.websiteUrl !== "null" ? biz.websiteUrl.trim() : "";
@@ -1661,8 +1846,11 @@ export async function deepLookupContactsForBusinesses(
 
       let fetchedCount = 0;
       while (queue.length > 0 && fetchedCount < maxPagesPerTarget) {
-        if (biz.email && biz.phone && biz.phone !== "Unlisted") break;
-        if (Date.now() - startTime > budgetMs - 800) break;
+        const hasEmailNow = Boolean(biz.email && String(biz.email).includes("@"));
+        const hasPhoneNow = Boolean(biz.phone && biz.phone !== "Unlisted");
+        const hasSocialNow = hasAnySocialProfile(getSocialProfilesForBusiness(biz));
+        if (hasEmailNow && hasPhoneNow && (hasSocialNow || fetchedCount >= 1)) break;
+        if (Date.now() > preAiDeadline - 350) break;
 
         const targetUrl = queue.shift()!;
         visited.add(targetUrl.replace(/\/$/, ""));
@@ -1690,22 +1878,34 @@ export async function deepLookupContactsForBusinesses(
         }
 
         const contacts = extractContactsFromHtml(pageRes.html, pageRes.finalUrl, biz.name, bizLocation);
-        if (contacts.emails.length > 0 || contacts.phones.length > 0) {
+        if (contacts.emails.length > 0 || contacts.phones.length > 0 || hasAnySocialProfile(contacts.socialProfiles)) {
           applyDiscoveredContact(biz, {
             email: contacts.emails[0],
             phone: contacts.phones[0],
             websiteUrl: rawWeb || contacts.websiteUrls[0] || null,
+            socialProfiles: contacts.socialProfiles,
+            socialUrls: contacts.socialUrls,
             sourceUrl: pageRes.finalUrl,
-            methodNote: "Live Website / Directory Page Contact Extraction"
+            methodNote: "Live Website / Directory Page Contact & Social Extraction"
           });
         }
       }
     });
   }
 
-  // STEP 3: Targeted Secondary Gemini Google Search Contact Lookup for leads still missing email or phone
+  // STEP 3: Targeted Secondary Gemini Google Search Contact & Social Lookup for leads missing email, phone, or social pages
   const needsAiContactLookup = working
-    .filter((b) => !b.email || !String(b.email).includes("@") || !b.phone || b.phone === "Unlisted")
+    .filter((b) => {
+      const missingContact = !b.email || !String(b.email).includes("@") || !b.phone || b.phone === "Unlisted";
+      const s = getSocialProfilesForBusiness(b);
+      const missingPrimarySocial = !s.facebook || !s.twitter || !s.tiktok;
+      return missingContact || missingPrimarySocial;
+    })
+    .sort((a, b) => {
+      const aMissingContact = (!a.email || !String(a.email).includes("@") || !a.phone || a.phone === "Unlisted") ? 0 : 1;
+      const bMissingContact = (!b.email || !String(b.email).includes("@") || !b.phone || b.phone === "Unlisted") ? 0 : 1;
+      return aMissingContact - bMissingContact;
+    })
     .slice(0, maxAiLookups);
 
   if (
@@ -1734,8 +1934,8 @@ export async function deepLookupContactsForBusinesses(
           .map((b, idx) => `${idx + 1}. "${b.name}" (${b.address || batchLoc})${b.websiteUrl ? ` [Website: ${b.websiteUrl}]` : ""}`)
           .join("\n");
 
-        const contactPrompt = `You are a thorough global B2B contact research specialist.
-Conduct a deep Google Search investigation across ${hints} to find the REAL, VERIFIED public email address, direct phone/mobile number, and official website URL for each business below:
+        const contactPrompt = `You are a thorough global B2B contact & social presence research specialist.
+Conduct a deep Google Search investigation across ${hints} as well as Facebook, X (Twitter), TikTok, Instagram, and LinkedIn to find the REAL, VERIFIED public email address, direct phone/mobile number, official website URL, and official social media profile URLs for each business below:
 
 ${contactPromptHeaderLocation(batchLoc, batchCat)}
 
@@ -1743,8 +1943,8 @@ Businesses to investigate:
 ${lookupList}
 
 STRICT AUTHENTICITY RULES:
-- Return ONLY genuinely published public email addresses and real phone numbers found in search citations.
-- NEVER guess, synthesize, or fabricate an email address (e.g. never invent info@company.com if not explicitly published). Set "email": null if not found.
+- Return ONLY genuinely published public email addresses, real phone numbers, and real official social profile URLs found in search results/citations.
+- NEVER guess, synthesize, or fabricate an email address or social media handle (e.g. never invent x.com/companyname or tiktok.com/@companyname if not genuinely found). Set missing fields to null.
 - Format phone numbers in full international E.164 format (+CountryCode ...) appropriate for ${batchLoc}, or null if no real number is found.
 
 Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
@@ -1754,7 +1954,12 @@ Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
     "email": "verified.public@email.com or null",
     "phone": "+country code phone or null",
     "websiteUrl": "https://... or null",
-    "sourceUrl": "https://... exact page URL where the email or phone was found"
+    "facebookUrl": "https://www.facebook.com/... or null",
+    "twitterUrl": "https://x.com/... or https://twitter.com/... or null",
+    "tiktokUrl": "https://www.tiktok.com/@... or null",
+    "instagramUrl": "https://www.instagram.com/... or null",
+    "linkedinUrl": "https://www.linkedin.com/... or null",
+    "sourceUrl": "https://... exact page URL where contact or social details were found"
   }
 ]`;
 
@@ -1771,7 +1976,7 @@ Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
             300
           ),
           new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error("Deep contact lookup timed out")), Math.min(remainingMs, 14000))
+            setTimeout(() => reject(new Error("Deep contact lookup timed out")), Math.min(Math.max(4000, remainingMs - 1500), 15000))
           )
         ]);
 
@@ -1793,13 +1998,44 @@ Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
           });
           if (!target) continue;
 
+          const matchingChunkSocialUrls = chunkUrls.filter(
+            (u) => classifySocialUrl(u) && urlMatchesBusiness(u, target.name || "")
+          );
+
+          const rowSocial = extractSocialProfilesFromUrls([
+            row.facebookUrl,
+            row.twitterUrl,
+            row.xUrl,
+            row.tiktokUrl,
+            row.instagramUrl,
+            row.linkedinUrl,
+            row.youtubeUrl,
+            ...(Array.isArray(row.socialUrls) ? row.socialUrls : []),
+            ...matchingChunkSocialUrls
+          ]);
+
           applyDiscoveredContact(target, {
             email: row.email,
             phone: row.phone,
             websiteUrl: row.websiteUrl,
+            socialProfiles: rowSocial,
             sourceUrl: row.sourceUrl || target.sourceUrl || chunkUrls[0],
-            methodNote: "Deep Web Search Contact Lookup"
+            methodNote: "Deep Web Search Contact & Social Lookup"
           });
+        }
+
+        // Also match any grounded social URLs from search citations directly to batch targets
+        for (const target of batch) {
+          const matchingSocialChunks = chunkUrls.filter(
+            (u) => classifySocialUrl(u) && urlMatchesBusiness(u, target.name || "")
+          );
+          if (matchingSocialChunks.length > 0) {
+            applyDiscoveredContact(target, {
+              socialUrls: matchingSocialChunks,
+              sourceUrl: matchingSocialChunks[0],
+              methodNote: "Grounded Search Social Profile Citation"
+            });
+          }
         }
       } catch (aiErr: any) {
         if (isQuotaExceededError(aiErr)) {
@@ -1811,9 +2047,11 @@ Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
     });
 
     // Follow-up fast scrape on newly discovered websiteUrls / contact pages / grounding URLs
-    const stillMissing = needsAiContactLookup.filter(
-      (b) => (!b.email || !String(b.email).includes("@") || !b.phone || b.phone === "Unlisted") && (b.websiteUrl || aiGroundingPool.length > 0)
-    );
+    const stillMissing = needsAiContactLookup.filter((b) => {
+      const missingContact = !b.email || !String(b.email).includes("@") || !b.phone || b.phone === "Unlisted";
+      const missingSocial = !hasAnySocialProfile(getSocialProfilesForBusiness(b));
+      return (missingContact || missingSocial) && (b.websiteUrl || aiGroundingPool.length > 0);
+    });
     if (stillMissing.length > 0 && Date.now() - startTime < budgetMs - 2000) {
       await runWithConcurrency(stillMissing.slice(0, 6), 4, async (biz) => {
         if (Date.now() - startTime > budgetMs - 1000) return;
@@ -1831,12 +2069,14 @@ Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
           const pageRes = await safeFetchUrl(u, { maxRedirects: 2, timeoutMs: 3500, maxResponseBodyBytes: 1200000 });
           if (!pageRes.ok || !pageRes.html) continue;
           const contacts = extractContactsFromHtml(pageRes.html, pageRes.finalUrl, biz.name, bizLocation);
-          if (contacts.emails.length > 0 || contacts.phones.length > 0) {
+          if (contacts.emails.length > 0 || contacts.phones.length > 0 || hasAnySocialProfile(contacts.socialProfiles)) {
             applyDiscoveredContact(biz, {
               email: contacts.emails[0],
               phone: contacts.phones[0],
+              socialProfiles: contacts.socialProfiles,
+              socialUrls: contacts.socialUrls,
               sourceUrl: pageRes.finalUrl,
-              methodNote: "Grounded Website Contact Extraction"
+              methodNote: "Grounded Website Contact & Social Extraction"
             });
             break;
           }
@@ -1847,10 +2087,12 @@ Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
               const subRes = await safeFetchUrl(subLinks[0], { maxRedirects: 2, timeoutMs: 3500, maxResponseBodyBytes: 1200000 });
               if (subRes.ok && subRes.html) {
                 const subContacts = extractContactsFromHtml(subRes.html, subRes.finalUrl, biz.name, bizLocation);
-                if (subContacts.emails.length > 0 || subContacts.phones.length > 0) {
+                if (subContacts.emails.length > 0 || subContacts.phones.length > 0 || hasAnySocialProfile(subContacts.socialProfiles)) {
                   applyDiscoveredContact(biz, {
                     email: subContacts.emails[0],
                     phone: subContacts.phones[0],
+                    socialProfiles: subContacts.socialProfiles,
+                    socialUrls: subContacts.socialUrls,
                     sourceUrl: subRes.finalUrl,
                     methodNote: "Grounded Contact Subpage Extraction"
                   });
@@ -1868,7 +2110,8 @@ Return ONLY a JSON array enclosed in \`\`\`json and \`\`\`:
     businesses: working,
     emailsDiscovered,
     phonesDiscovered,
-    websitesDiscovered
+    websitesDiscovered,
+    socialProfilesDiscovered
   };
 }
 

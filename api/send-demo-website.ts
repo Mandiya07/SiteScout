@@ -1,4 +1,4 @@
-import { app } from "../server";
+import { invokeExpressApp } from "../server";
 
 export default function handler(req: any, res: any) {
   // Ensure req.url matches the send-demo-website route inside the Express router
@@ -12,20 +12,5 @@ export default function handler(req: any, res: any) {
     req.url = "/api/send-demo-website";
   }
 
-  if (typeof req.body === "string") {
-    const trimmed = req.body.trim();
-    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-      try {
-        req.body = JSON.parse(trimmed);
-      } catch {
-        // Leave body as-is if not valid JSON
-      }
-    }
-  }
-
-  if (req.body && typeof req.body === "object") {
-    req._body = true;
-  }
-
-  return app(req, res);
+  return invokeExpressApp(req, res);
 }

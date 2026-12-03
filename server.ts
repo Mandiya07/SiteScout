@@ -5,6 +5,13 @@ import { safeFetchUrl } from "./server/ssrfGuard";
 import { generateStaticHtml, escapeHtml } from "./src/lib/htmlGenerator";
 import { buildBusinessTruthProfile, normalizeUrl, extractDomain } from "./src/lib/businessTruth";
 import { resolveDeterministicBusinessId, deduplicateAndIngestBusinesses } from "./src/lib/businessIdentity";
+import {
+  classifySocialUrl,
+  extractSocialProfilesFromUrls,
+  getSocialProfilesForBusiness,
+  hasAnySocialProfile,
+  mergeSocialProfiles
+} from "./src/lib/socialProfiles";
 import { assignIndustryTag } from "./src/lib/industryTagger";
 import { normalizeWebsiteSchema, extractCleanCity } from "./src/lib/websiteSchema";
 import { generateWhatsappLink, normalizePhoneNumber } from "./src/lib/formatters";
@@ -220,8 +227,11 @@ app.use(configureCorsAndCsrf({
   isDevOrTest: serverConfig.env === "development" || serverConfig.env === "testing"
 }));
 
-// Vercel serverless compatibility: avoid body-parser hang on already-parsed stream
+// Vercel serverless compatibility: avoid body-parser hang on already-parsed string or Buffer bodies
 app.use((req: any, _res: any, next: any) => {
+  if (Buffer.isBuffer(req.body)) {
+    req.body = req.body.toString("utf-8");
+  }
   if (typeof req.body === "string") {
     const trimmed = req.body.trim();
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
@@ -867,6 +877,7 @@ CRITICAL ACCURACY & CONTACT AUTHENTICITY MANDATES FOR ALL CITIES GLOBALLY:
      * If NO public email address is listed or published, set "email": null or "Unlisted".
      * ABSOLUTELY NEVER synthesize, fabricate, or make up an email address (such as guessing "contact@businessname.com").
    - Identify their exact source URL where this business listing or contact details were found.
+   - SOCIAL MEDIA PAGES (ZERO FABRICATION): Also look up any genuine official public social media pages for the business — specifically Facebook ("facebookUrl"), X / Twitter ("twitterUrl"), TikTok ("tiktokUrl"), Instagram ("instagramUrl"), and LinkedIn ("linkedinUrl"). Set any missing or unconfirmed social URL to null; NEVER guess or fabricate a handle.
    - Check if they have an active corporate website, or if they only have a directory/social page with NO official website (websiteUrl: null).
    - Note the exact directory or platform where you confirmed their real listing.
    - If a real public rating and review count is shown on their listing, include it. If not found or unlisted, set rating to 0 and reviewsCount to 0. NEVER fabricate a rating or review count.
@@ -881,6 +892,11 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
     "websiteUrl": "https://... or null if no corporate website exists",
     "sourceUrl": "https://... exact directory or web URL where this business listing was found",
     "directorySource": "Name of public directory or platform where listing was confirmed",
+    "facebookUrl": "https://facebook.com/... or null",
+    "twitterUrl": "https://x.com/... or null",
+    "tiktokUrl": "https://tiktok.com/@... or null",
+    "instagramUrl": "https://instagram.com/... or null",
+    "linkedinUrl": "https://linkedin.com/... or null",
     "rating": 0,
     "reviewsCount": 0,
     "hasWebsite": false,
@@ -954,7 +970,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         }
         return (async () => {
           try {
-            const searchTimeoutMs = process.env.VERCEL ? 7500 : 45000;
+            const searchTimeoutMs = process.env.VERCEL ? 18000 : 45000;
             const response = await withTimeout(
               generateContentWithRetry({
                 model: "gemini-4-hydrogen",
@@ -1007,13 +1023,31 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
       const mergedMap = new Map<string, any>();
       const mergeCandidate = (item: any) => {
         if (!item || !item.name) return;
+        const itemSocial = mergeSocialProfiles(
+          item.socialProfiles,
+          extractSocialProfilesFromUrls([
+            item.facebookUrl,
+            item.twitterUrl,
+            item.xUrl,
+            item.tiktokUrl,
+            item.instagramUrl,
+            item.linkedinUrl,
+            item.youtubeUrl,
+            ...(Array.isArray(item.socialUrls) ? item.socialUrls : []),
+            item.sourceUrl,
+            item.websiteUrl
+          ])
+        );
         const key = normalizeCompanyKey(item.name) || item.name.toLowerCase().trim();
         const existing = mergedMap.get(key);
         if (!existing) {
-          mergedMap.set(key, { ...item });
+          mergedMap.set(key, {
+            ...item,
+            ...(itemSocial ? { socialProfiles: itemSocial, hasSocial: true } : {})
+          });
           return;
         }
-        // Enrich existing record with verified email, phone, website, or official sourceUrl
+        // Enrich existing record with verified email, phone, website, social profiles, or official sourceUrl
         if ((!existing.email || !String(existing.email).includes("@")) && item.email) {
           existing.email = item.email;
         }
@@ -1023,6 +1057,12 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         if ((!existing.websiteUrl || existing.websiteUrl === "null") && item.websiteUrl && item.websiteUrl !== "null") {
           existing.websiteUrl = item.websiteUrl;
           existing.hasWebsite = true;
+        }
+        if (itemSocial) {
+          existing.socialProfiles = mergeSocialProfiles(existing.socialProfiles, itemSocial);
+          if (hasAnySocialProfile(existing.socialProfiles)) {
+            existing.hasSocial = true;
+          }
         }
         if (item.sourceUrl && (!existing.sourceUrl || existing.sourceUrl.includes("cic.co.sz"))) {
           existing.sourceUrl = item.sourceUrl;
@@ -1101,8 +1141,8 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         category,
         groundingUrls,
         maxWebScrapes: process.env.VERCEL ? 12 : 16,
-        maxAiLookups: process.env.VERCEL ? 6 : 12,
-        timeoutBudgetMs: process.env.VERCEL ? 5500 : 28000
+        maxAiLookups: process.env.VERCEL ? 8 : 12,
+        timeoutBudgetMs: process.env.VERCEL ? 18000 : 28000
       });
       rawBusinesses = deepLookupOutcome.businesses;
 
@@ -1124,6 +1164,23 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         const cleanEmail = sanitizeAuthenticEmail(b.email, b.name);
         const hasEmail = Boolean(cleanEmail);
 
+        const mergedSocialProfiles = mergeSocialProfiles(
+          mergeSocialProfiles(b.socialProfiles, b.presence?.socialProfiles),
+          extractSocialProfilesFromUrls([
+            b.facebookUrl,
+            b.twitterUrl,
+            b.xUrl,
+            b.tiktokUrl,
+            b.instagramUrl,
+            b.linkedinUrl,
+            b.youtubeUrl,
+            ...(Array.isArray(b.socialUrls) ? b.socialUrls : []),
+            b.sourceUrl,
+            rawWebUrl
+          ])
+        );
+        const hasAnySocial = hasAnySocialProfile(mergedSocialProfiles) || Boolean(b.hasSocial);
+
         const presence: any = {
           hasWebsite: isLiveWebsite,
           websiteStatus,
@@ -1134,8 +1191,9 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           isSsl: false,
           isAudited: false,
           hasEmail,
-          facebookStatus: b.hasSocial ? "active" : "none",
-          instagramStatus: b.hasSocial ? "weak" : "none",
+          facebookStatus: mergedSocialProfiles?.facebook ? "active" : (hasAnySocial ? "active" : "none"),
+          instagramStatus: mergedSocialProfiles?.instagram ? "active" : (b.hasSocial && !mergedSocialProfiles ? "weak" : "none"),
+          ...(mergedSocialProfiles ? { socialProfiles: mergedSocialProfiles } : {}),
           googleProfileQuality: "fair",
           reviewCountStatus: reviewsCount < 10 ? (reviewsCount === 0 ? "unlisted" : "few") : "average",
           photosStatus: isLiveWebsite ? "sufficient" : "missing",
@@ -1149,6 +1207,9 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         const defs = computeDefaultDeficits(presence);
         if (!cleanEmail && validatedPhone === "Unlisted") {
           defs.missingContact = true;
+        }
+        if (hasAnySocial) {
+          defs.noSocialMedia = false;
         }
         presence.deficits = defs;
         const detailedDefs = computeDetailedDeficits(presence);
@@ -1175,8 +1236,8 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           }
         }
 
-        const evidenceList: any[] = [];
-        if (assignedSourceUrl) {
+        const evidenceList: any[] = Array.isArray(b.evidenceList) ? [...b.evidenceList] : [];
+        if (assignedSourceUrl && !evidenceList.some((e: any) => (e.url || e.sourceUrl) === assignedSourceUrl)) {
           const urlNorm = normalizeUrl(assignedSourceUrl);
           const bizDomain = extractDomain(rawWebUrl);
           const isDomainMatch = bizDomain && urlNorm && urlNorm.includes(bizDomain);
@@ -1184,7 +1245,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
 
           evidenceList.push({
             id: `ev_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            sourceType: assignedSourceUrl.includes("facebook.com") || assignedSourceUrl.includes("instagram.com")
+            sourceType: classifySocialUrl(assignedSourceUrl)
               ? "SOCIAL_PROFILE"
               : (hasCandidateUrl && rawWebUrl === assignedSourceUrl ? "BUSINESS_WEBSITE" : "BUSINESS_DIRECTORY"),
             url: assignedSourceUrl,
@@ -1198,6 +1259,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
               ...(validatedPhone !== "Unlisted" ? ["phone"] : []),
               ...(hasEmail ? ["email"] : []),
               ...(isLiveWebsite ? ["website"] : []),
+              ...(hasAnySocialProfile(mergedSocialProfiles) ? ["socialLinks"] : []),
               ...(b.category ? ["category"] : [])
             ],
             associationMethod: isExactMatch ? "EXACT_URL" : isDomainMatch ? "DOMAIN_MATCH" : "ENTITY_MATCH",
@@ -1258,6 +1320,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           email: cleanEmail,
           websiteUrl: hasCandidateUrl ? rawWebUrl : undefined,
           websiteStatus,
+          ...(mergedSocialProfiles ? { socialProfiles: mergedSocialProfiles } : {}),
           reviewsCount,
           rating,
           directorySource: b.directorySource || directorySource || "Public Business Directory",
@@ -1343,8 +1406,10 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           cicTotalMatched: cicResult.totalMatched,
           emailsDiscovered: deepLookupOutcome.emailsDiscovered,
           phonesDiscovered: deepLookupOutcome.phonesDiscovered,
+          socialProfilesDiscovered: deepLookupOutcome.socialProfilesDiscovered,
           totalWithEmail: dedupedBizs.filter((b: any) => Boolean(b.email && String(b.email).includes("@"))).length,
-          totalWithPhone: dedupedBizs.filter((b: any) => b.phone && b.phone !== "Unlisted").length
+          totalWithPhone: dedupedBizs.filter((b: any) => b.phone && b.phone !== "Unlisted").length,
+          totalWithSocial: dedupedBizs.filter((b: any) => hasAnySocialProfile(getSocialProfilesForBusiness(b))).length
         }
       };
     });
@@ -1417,9 +1482,9 @@ app.post("/api/enrich-contacts", optionalAuthToken, searchLimiter, async (req, r
       city,
       country,
       category,
-      maxWebScrapes: process.env.VERCEL ? 16 : 25,
-      maxAiLookups: process.env.VERCEL ? 8 : 16,
-      timeoutBudgetMs: process.env.VERCEL ? 8500 : 45000
+      maxWebScrapes: process.env.VERCEL ? 18 : 25,
+      maxAiLookups: process.env.VERCEL ? 12 : 16,
+      timeoutBudgetMs: process.env.VERCEL ? 32000 : 45000
     });
 
     const enrichedBusinesses = lookupRes.businesses.map((b: any) => {
@@ -1430,10 +1495,18 @@ app.post("/api/enrich-contacts", optionalAuthToken, searchLimiter, async (req, r
       const hasEmail = Boolean(cleanEmail);
       const hasPhone = Boolean(validPhone && validPhone !== "Unlisted");
 
+      const mergedSocial = getSocialProfilesForBusiness(b);
+      const hasSocialNow = hasAnySocialProfile(mergedSocial);
       const updatedPresence = {
         ...(b.presence || {}),
         hasEmail,
         websiteUrl: b.websiteUrl || b.presence?.websiteUrl,
+        ...(hasSocialNow ? { socialProfiles: mergedSocial } : {}),
+        ...(mergedSocial.facebook ? { facebookStatus: "active" } : {}),
+        ...(mergedSocial.instagram ? { instagramStatus: "active" } : {}),
+        ...(b.presence?.deficits && hasSocialNow
+          ? { deficits: { ...b.presence.deficits, noSocialMedia: false } }
+          : {}),
         contactCompleteness: hasEmail && hasPhone ? "complete" : (hasEmail || hasPhone ? "partial" : "missing")
       };
 
@@ -1441,6 +1514,7 @@ app.post("/api/enrich-contacts", optionalAuthToken, searchLimiter, async (req, r
         ...b,
         email: cleanEmail,
         phone: validPhone,
+        ...(hasSocialNow ? { socialProfiles: mergedSocial } : {}),
         presence: updatedPresence,
         verificationState: (hasEmail || hasPhone) && (b.sourceUrl || b.websiteUrl)
           ? (b.verificationState === "VERIFIED" ? "VERIFIED" : "CONTACT_READY")
@@ -1455,7 +1529,8 @@ app.post("/api/enrich-contacts", optionalAuthToken, searchLimiter, async (req, r
       businesses: enrichedBusinesses,
       emailsDiscovered: lookupRes.emailsDiscovered,
       phonesDiscovered: lookupRes.phonesDiscovered,
-      websitesDiscovered: lookupRes.websitesDiscovered
+      websitesDiscovered: lookupRes.websitesDiscovered,
+      socialProfilesDiscovered: lookupRes.socialProfilesDiscovered
     });
   } catch (err: any) {
     console.error("[Enrich Contacts API] Error:", err);
@@ -6502,4 +6577,49 @@ async function startServer() {
 
 if (!process.env.VERCEL) {
   startServer();
+}
+
+export function invokeExpressApp(req: any, res: any): Promise<void> {
+  if (Buffer.isBuffer(req.body)) {
+    req.body = req.body.toString("utf-8");
+  }
+  if (typeof req.body === "string") {
+    const trimmed = req.body.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        req.body = JSON.parse(trimmed);
+      } catch {
+        // Leave body as-is if not valid JSON
+      }
+    }
+  }
+  if (req.body && typeof req.body === "object") {
+    req._body = true;
+  }
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    if (typeof res?.once === "function") {
+      res.once("finish", done);
+      res.once("close", done);
+    }
+    try {
+      (app as any)(req, res, (err: any) => {
+        if (err && res && !res.headersSent) {
+          res.status(500).json({ error: err?.message || "Internal server error" });
+        }
+        done();
+      });
+    } catch (err: any) {
+      if (res && !res.headersSent) {
+        res.status(500).json({ error: err?.message || "Internal server error" });
+      }
+      done();
+    }
+  });
 }

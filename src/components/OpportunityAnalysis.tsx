@@ -8,6 +8,7 @@ import {
   Gauge, Lock, Unlock, Copy, CheckCheck
 } from "lucide-react";
 import { Business, DigitalDeficitAudit, WebsiteAuditPayload } from "../types";
+import { formatSocialProfilesList, getSocialProfilesForBusiness, hasAnySocialProfile } from "../lib/socialProfiles";
 
 interface OpportunityAnalysisProps {
   business: Business;
@@ -207,7 +208,7 @@ export default function OpportunityAnalysis({
       noWebsite: !biz.presence?.hasWebsite,
       outdatedWebsite: false,
       noGooglePresence: biz.presence?.googleProfileQuality === 'poor',
-      noSocialMedia: false,
+      noSocialMedia: !hasAnySocialProfile(getSocialProfilesForBusiness(biz)) && biz.presence?.facebookStatus === 'none' && biz.presence?.instagramStatus === 'none',
       poorBranding: false,
       noWhatsappCta: false,
       noOnlineCatalogue: false,
@@ -654,6 +655,30 @@ export default function OpportunityAnalysis({
                   {business.address}
                 </span>
               </div>
+              {(() => {
+                const socialEntries = formatSocialProfilesList(getSocialProfilesForBusiness(business));
+                if (socialEntries.length === 0) return null;
+                return (
+                  <div className="pt-1 flex flex-col gap-1.5 text-xs">
+                    <span className="text-slate-500 dark:text-slate-400 font-medium">Social Pages</span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {socialEntries.map((item) => (
+                        <a
+                          key={item.key}
+                          href={item.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title={`Open verified ${item.label} page (${item.url})`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-blue-700 dark:hover:text-blue-300 transition-colors"
+                        >
+                          <span>{item.label}</span>
+                          <ExternalLink className="h-3 w-3 opacity-70" />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
           </div>
 
           {/* Action Button */}

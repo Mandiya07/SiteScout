@@ -4,6 +4,12 @@ import { buildBusinessTruthProfile, normalizeUrl, extractDomain } from "./busine
 import { evaluateProspectQualification } from "./prospectQualification";
 import { assignIndustryTag } from "./industryTagger";
 import { sanitizeAuthenticEmail } from "./authenticDirectory";
+import {
+  classifySocialUrl,
+  extractSocialProfilesFromUrls,
+  hasAnySocialProfile,
+  mergeSocialProfiles
+} from "./socialProfiles";
 
 export interface SearchQuery {
   category: string;
@@ -280,13 +286,29 @@ export function normalizeSearchResult(
   const providerId = rawBusiness.sourceId || rawBusiness.id || (candidateDomain && !isGeneric ? candidateDomain : undefined);
 
   const cleanEmail = sanitizeAuthenticEmail(rawBusiness.email, rawBusiness.name || rawBusiness.title);
+  const extractedSocialProfiles = mergeSocialProfiles(
+    mergeSocialProfiles(rawBusiness.socialProfiles, rawBusiness.presence?.socialProfiles),
+    extractSocialProfilesFromUrls([
+      rawBusiness.facebookUrl,
+      rawBusiness.twitterUrl,
+      rawBusiness.xUrl,
+      rawBusiness.tiktokUrl,
+      rawBusiness.instagramUrl,
+      rawBusiness.linkedinUrl,
+      rawBusiness.youtubeUrl,
+      ...(Array.isArray(rawBusiness.socialUrls) ? rawBusiness.socialUrls : []),
+      assignedSourceUrl,
+      rawWebUrl
+    ])
+  );
+  const hasSocialSignal = hasAnySocialProfile(extractedSocialProfiles) || Boolean(rawBusiness.hasSocial);
 
   // Build Provenance Evidence
   const evidenceList: EvidenceItem[] = Array.isArray(rawBusiness.evidenceList) ? [...rawBusiness.evidenceList] : [];
-  if (assignedSourceUrl) {
+  if (assignedSourceUrl && !evidenceList.some((e: any) => (e.url || e.sourceUrl) === assignedSourceUrl)) {
     evidenceList.push({
       id: `ev_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      sourceType: assignedSourceUrl.includes("facebook.com") || assignedSourceUrl.includes("instagram.com")
+      sourceType: classifySocialUrl(assignedSourceUrl)
         ? "SOCIAL_PROFILE"
         : (rawWebUrl === assignedSourceUrl ? "BUSINESS_WEBSITE" : "BUSINESS_DIRECTORY"),
       url: assignedSourceUrl,
@@ -299,6 +321,7 @@ export function normalizeSearchResult(
         ...(rawBusiness.phone && rawBusiness.phone !== "Unlisted" ? ["phone"] : []),
         ...(cleanEmail ? ["email"] : []),
         ...(rawWebUrl ? ["website"] : []),
+        ...(hasAnySocialProfile(extractedSocialProfiles) ? ["socialLinks"] : []),
         ...(category ? ["category"] : [])
       ],
       associationMethod: rawWebUrl === assignedSourceUrl ? "EXACT_URL" : "ENTITY_MATCH",
@@ -385,6 +408,7 @@ export function normalizeSearchResult(
     email: rawEmail,
     websiteUrl: rawWebUrl,
     websiteStatus,
+    ...(extractedSocialProfiles ? { socialProfiles: extractedSocialProfiles } : {}),
     rating,
     reviewsCount,
     directorySource: rawBusiness.directorySource || providerName,
@@ -412,8 +436,9 @@ export function normalizeSearchResult(
       websiteUrl: rawWebUrl,
       websiteStatus,
       hasEmail: !!rawEmail,
-      facebookStatus: rawBusiness.hasSocial ? "active" : "none",
-      instagramStatus: "none",
+      facebookStatus: extractedSocialProfiles?.facebook ? "active" : (hasSocialSignal ? "active" : "none"),
+      instagramStatus: extractedSocialProfiles?.instagram ? "active" : (rawBusiness.presence?.instagramStatus || "none"),
+      ...(extractedSocialProfiles ? { socialProfiles: extractedSocialProfiles } : {}),
       googleProfileQuality: "fair",
       reviewCountStatus: reviewsCount < 10 ? "few" : "average",
       photosStatus: "sufficient",

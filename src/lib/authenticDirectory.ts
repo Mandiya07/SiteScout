@@ -1008,12 +1008,59 @@ export function sanitizeAuthenticEmail(
     return undefined;
   }
 
-  // Reject scraped image/code asset patterns like icon@2x.png or bundle.js
-  if (/\.(png|jpe?g|gif|webp|svg|ico|css|js|woff2?|ttf|pdf)$/i.test(lower)) {
+  // Reject scraped image/code/document asset patterns like icon@2x.png, doc@1.md, or bundle.js
+  if (/\.(png|jpe?g|gif|webp|svg|ico|css|js|mjs|cjs|jsx|ts|tsx|py|go|rb|sh|md|json|xml|ya?ml|txt|csv|pdf|docx?|xlsx?|zip|woff2?|ttf|eot)$/i.test(lower)) {
     return undefined;
   }
 
   const [localPart, domainPart] = lower.split("@");
+  if (!localPart || !domainPart || localPart.length > 64 || domainPart.length > 253) {
+    return undefined;
+  }
+  if (localPart.startsWith(".") || localPart.endsWith(".") || localPart.includes("..") || domainPart.includes("..")) {
+    return undefined;
+  }
+
+  const domainLabels = domainPart.split(".");
+  if (
+    domainLabels.length < 2 ||
+    domainLabels.some((lbl) => !lbl || lbl.length > 63 || lbl.startsWith("-") || lbl.endsWith("-"))
+  ) {
+    return undefined;
+  }
+
+  const tld = domainLabels[domainLabels.length - 1];
+  // 2-letter ccTLDs are valid (e.g. .sz, .za, .uk, .ke, .io, .ai), minus file extensions filtered above.
+  // 3+ letter TLDs must match genuine IANA gTLDs / business / geo TLDs so arbitrary text like "Pub@B.D.Riley" is rejected.
+  const VALID_MULTI_CHAR_TLDS = new Set([
+    "com", "net", "org", "edu", "gov", "mil", "int", "biz", "info", "name", "pro", "mobi", "coop", "aero",
+    "jobs", "travel", "tel", "asia", "cat", "post", "app", "dev", "tech", "online", "site", "store", "shop",
+    "club", "xyz", "top", "vip", "work", "life", "live", "world", "space", "email", "cloud", "digital",
+    "agency", "studio", "design", "media", "group", "solutions", "services", "consulting", "construction",
+    "builders", "plumbing", "roofing", "solar", "lighting", "contractors", "engineering", "architect", "law",
+    "legal", "attorney", "clinic", "health", "dental", "care", "medical", "hospital", "doctor", "auto",
+    "cars", "motors", "repair", "tires", "parts", "tours", "hotel", "holiday", "vacations", "academy",
+    "school", "education", "training", "salon", "beauty", "spa", "fitness", "yoga", "estate", "properties",
+    "property", "realty", "homes", "house", "land", "rentals", "apartments", "restaurant", "cafe", "bar",
+    "pub", "catering", "food", "coffee", "pizza", "bakery", "marketing", "graphics", "photo", "photography",
+    "print", "events", "farm", "transport", "logistics", "delivery", "express", "moving", "security",
+    "cleaning", "accountants", "finance", "capital", "ventures", "partners", "associates", "enterprises",
+    "industries", "holdings", "management", "company", "supply", "team", "support", "systems", "network",
+    "software", "africa", "capetown", "joburg", "durban", "london", "nyc", "berlin", "paris", "dubai",
+    "tokyo", "melbourne", "sydney", "global", "international", "center", "centre", "fit", "fund", "exchange",
+    "direct", "plus", "one", "zone", "city", "town", "place", "guide", "directory", "reviews", "deals",
+    "sale", "market", "trade", "expert", "today", "news", "press", "blog", "wiki", "page", "link", "click",
+    "art", "ink", "fun", "icu", "win", "bid", "run", "pet", "vet", "tax", "cpa", "dds", "church", "faith",
+    "florist", "furniture", "kitchen", "garden", "tools", "jewelry", "fashion", "boutique", "clothing",
+    "shoes", "gift", "gifts", "music", "film", "video", "audio", "radio", "social", "community", "charity",
+    "foundation", "gives", "family", "kids", "gallery", "museum", "theatre", "theater", "works", "mortgage",
+    "insurance", "loans", "bank", "money", "gold", "energy", "green", "eco", "bio", "web", "website", "host",
+    "hosting", "domains", "limited", "ltd", "inc", "llc", "corp", "gmbh"
+  ]);
+
+  if (tld.length !== 2 && !VALID_MULTI_CHAR_TLDS.has(tld)) {
+    return undefined;
+  }
 
   // Filter placeholder, dummy, and generic template domains
   const blockedDomains = [

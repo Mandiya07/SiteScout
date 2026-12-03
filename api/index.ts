@@ -1,4 +1,4 @@
-import { app } from "../server";
+import { invokeExpressApp } from "../server";
 
 export default function handler(req: any, res: any) {
   // Restore original /api/* path when Vercel rewrites /api/(.*) -> /api/index?__path=$1
@@ -33,20 +33,5 @@ export default function handler(req: any, res: any) {
     // Keep existing req.url if URL parsing fails
   }
 
-  if (typeof req.body === "string") {
-    const trimmed = req.body.trim();
-    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-      try {
-        req.body = JSON.parse(trimmed);
-      } catch {
-        // Leave body as-is if not valid JSON
-      }
-    }
-  }
-
-  if (req.body && typeof req.body === "object") {
-    req._body = true;
-  }
-
-  return app(req, res);
+  return invokeExpressApp(req, res);
 }

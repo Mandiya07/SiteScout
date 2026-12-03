@@ -2716,6 +2716,15 @@ export interface PreviewTelemetryEvent {
   details?: Record<string, any>;
 }
 
+export interface SocialProfiles {
+  facebook?: string;
+  twitter?: string;
+  tiktok?: string;
+  instagram?: string;
+  linkedin?: string;
+  youtube?: string;
+}
+
 export interface PresenceMetrics {
   hasWebsite: boolean;
   websiteStatus?: WebsiteStatus;
@@ -2729,6 +2738,7 @@ export interface PresenceMetrics {
   hasEmail: boolean;
   facebookStatus: "active" | "weak" | "none";
   instagramStatus: "active" | "weak" | "none";
+  socialProfiles?: SocialProfiles;
   googleProfileQuality: "good" | "fair" | "poor";
   reviewCountStatus: "few" | "average" | "many";
   photosStatus: "sufficient" | "missing" | "outdated";
@@ -2847,6 +2857,7 @@ export interface Business {
   email?: string;
   websiteUrl?: string;
   websiteStatus?: WebsiteStatus;
+  socialProfiles?: SocialProfiles;
   reviewsCount: number;
   rating: number;
   presence: PresenceMetrics;

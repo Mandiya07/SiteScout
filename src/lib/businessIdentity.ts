@@ -1,5 +1,6 @@
 import { Business, EvidenceItem, CanonicalSalesStage } from "../types";
 import { normalizeUrl, extractDomain, normalizeEntityName } from "./businessTruth";
+import { hasAnySocialProfile, mergeSocialProfiles } from "./socialProfiles";
 
 /**
  * MICRO-PHASE 9A: DETERMINISTIC BUSINESS IDENTITY & DEDUPLICATION ENGINE
@@ -12,9 +13,14 @@ import { normalizeUrl, extractDomain, normalizeEntityName } from "./businessTrut
 export const GENERIC_PLATFORM_DOMAINS = new Set([
   "facebook.com",
   "fb.com",
+  "fb.me",
   "instagram.com",
+  "instagr.am",
   "twitter.com",
   "x.com",
+  "tiktok.com",
+  "youtube.com",
+  "youtu.be",
   "linkedin.com",
   "yellowpages.com",
   "yellowpages.co.sz",
@@ -670,6 +676,20 @@ export function mergeBusinessRecords(
     merged.presence = {
       ...(existing.presence || incoming.presence),
       hasEmail: true
+    } as any;
+  }
+
+  const mergedSocial = mergeSocialProfiles(
+    existing.socialProfiles || existing.presence?.socialProfiles,
+    incoming.socialProfiles || incoming.presence?.socialProfiles
+  );
+  if (mergedSocial && hasAnySocialProfile(mergedSocial)) {
+    merged.socialProfiles = mergedSocial;
+    merged.presence = {
+      ...(merged.presence || existing.presence || incoming.presence || {}),
+      socialProfiles: mergedSocial,
+      ...(mergedSocial.facebook ? { facebookStatus: "active" } : {}),
+      ...(mergedSocial.instagram ? { instagramStatus: "active" } : {})
     } as any;
   }
   if (incoming.lastContactedAt) {

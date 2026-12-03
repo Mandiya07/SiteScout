@@ -29,12 +29,20 @@ import { generateWhatsappLink } from "../lib/formatters";
 import { buildLocalProtocolUrl, dispatchDemoWebsite } from "../lib/demoOutreach";
 import { sortPipelineProspects } from "../lib/prospectQualification";
 import {
+  classifySocialUrl,
+  extractSocialProfilesFromOsmTags,
+  mergeSocialProfiles,
+  hasAnySocialProfile,
+  formatSocialProfilesList
+} from "../lib/socialProfiles";
+import {
   shouldQueryCicEswatiniDirectory,
   formatCicRecordAsRawBusiness,
   decodeCloudflareEmail,
   extractContactsFromHtml,
   discoverContactLinksFromHtml,
-  getCategoryDirectoryHints
+  getCategoryDirectoryHints,
+  computeDeepLookupStageBudgets
 } from "../../server/services/contactLookupService";
 import {
   isQuotaExceededError,
@@ -1019,7 +1027,7 @@ describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", (
       assert.ok(finderSrc.includes("Deep Contact Lookup") && finderSrc.includes("Lookup Contact"));
 
       const pipelineSrc = fs.readFileSync(path.resolve(process.cwd(), "src/components/ProspectPipeline.tsx"), "utf-8");
-      assert.ok(pipelineSrc.includes("Deep Lookup Email & Phone") && pipelineSrc.includes("Deep Lookup Missing Contacts"));
+      assert.ok(pipelineSrc.includes("Deep Lookup Contacts & Social") && pipelineSrc.includes("Deep Lookup Missing Contacts & Social"));
 
       const appSrc = fs.readFileSync(path.resolve(process.cwd(), "src/App.tsx"), "utf-8");
       assert.ok(appSrc.includes('authedFetch("/api/enrich-contacts"'));
@@ -1215,7 +1223,9 @@ describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", (
 
       const serverSrc = fs.readFileSync(path.resolve(process.cwd(), "server.ts"), "utf-8");
       assert.ok(serverSrc.includes("function parseCityAndCountryInputs"), "server.ts must parse comma-separated city/country strings cleanly");
-      assert.ok(serverSrc.includes("process.env.VERCEL ? 7500"), "server.ts must bound search timeout for Vercel serverless functions");
+      assert.ok(serverSrc.includes("process.env.VERCEL ? 18000"), "server.ts must grant adequate search timeout within Vercel 60s maxDuration");
+      assert.ok(serverSrc.includes("process.env.VERCEL ? 32000"), "server.ts /api/enrich-contacts must grant adequate Vercel deep lookup budget");
+      assert.ok(serverSrc.includes("export function invokeExpressApp"), "server.ts must export invokeExpressApp for Vercel async lifecycle completion");
       assert.ok(serverSrc.includes("process.env.NODE_ENV !== \"production\" && !process.env.VERCEL"), "server.ts must guard Vite dev middleware behind !process.env.VERCEL");
       assert.ok(serverSrc.includes("const vitePkg = \"vite\""), "server.ts must avoid static Vite tracing on serverless bundles");
     });
@@ -1367,6 +1377,108 @@ describe("MICRO-PHASE 19C: AI Website Generation & Visual Quality Validation", (
 
       const appSrc = fs.readFileSync(path.resolve(process.cwd(), "src/App.tsx"), "utf-8");
       assert.ok(appSrc.includes("handleDeleteProspect") && appSrc.includes("handleDeleteSite"), "App.tsx must wire permanent delete handlers for leads and sites");
+    });
+  });
+
+  describe("SECTION S: Social Media Discovery, Normalization & Verification (Facebook, X/Twitter, TikTok, Instagram, LinkedIn, YouTube)", () => {
+    it("classifySocialUrl normalizes valid profiles and rejects junk/sharer/tracker URLs", () => {
+      const fb1 = classifySocialUrl("https://www.facebook.com/AcmeRoofingPty?fbclid=12345");
+      assert.strictEqual(fb1?.platform, "facebook");
+      assert.strictEqual(fb1?.url, "https://www.facebook.com/AcmeRoofingPty");
+
+      const tw1 = classifySocialUrl("https://x.com/AcmeBuilders/status/1892039182");
+      assert.strictEqual(tw1?.platform, "twitter");
+      assert.strictEqual(tw1?.url, "https://x.com/acmebuilders");
+
+      const tk1 = classifySocialUrl("https://www.tiktok.com/@acme_bakery?lang=en");
+      assert.strictEqual(tk1?.platform, "tiktok");
+      assert.strictEqual(tk1?.url, "https://www.tiktok.com/@acme_bakery");
+
+      const ig1 = classifySocialUrl("https://instagram.com/safari_lodge_eswatini/");
+      assert.strictEqual(ig1?.platform, "instagram");
+      assert.strictEqual(ig1?.url, "https://instagram.com/safari_lodge_eswatini");
+
+      const li1 = classifySocialUrl("https://www.linkedin.com/company/eswatini-construction/");
+      assert.strictEqual(li1?.platform, "linkedin");
+      assert.strictEqual(li1?.url, "https://www.linkedin.com/company/eswatini-construction");
+
+      assert.strictEqual(classifySocialUrl("https://www.facebook.com/sharer/sharer.php?u=https://example.com"), null);
+      assert.strictEqual(classifySocialUrl("https://x.com/intent/tweet?text=hello"), null);
+    });
+
+    it("extractSocialProfilesFromOsmTags parses contact:facebook and contact:twitter/x tags correctly", () => {
+      const tags = {
+        name: "Mbabane Timber",
+        "contact:facebook": "https://facebook.com/MbabaneTimber",
+        "contact:twitter": "@MbabaneTimber",
+        "contact:tiktok": "mbabanetimber"
+      };
+      const extracted = extractSocialProfilesFromOsmTags(tags);
+      assert.strictEqual(extracted.facebook, "https://facebook.com/MbabaneTimber");
+      assert.strictEqual(extracted.twitter, "https://x.com/MbabaneTimber");
+      assert.strictEqual(extracted.tiktok, "https://www.tiktok.com/@mbabanetimber");
+    });
+
+    it("mergeSocialProfiles and formatSocialProfilesList summarize discovered social pages cleanly", () => {
+      const p1 = { facebook: "https://facebook.com/BizA" };
+      const p2 = { twitter: "https://x.com/BizA", tiktok: "https://www.tiktok.com/@biza" };
+      const merged = mergeSocialProfiles(p1, p2);
+
+      assert.strictEqual(merged?.facebook, "https://facebook.com/BizA");
+      assert.strictEqual(merged?.twitter, "https://x.com/BizA");
+      assert.strictEqual(merged?.tiktok, "https://www.tiktok.com/@biza");
+      assert.strictEqual(hasAnySocialProfile(merged), true);
+
+      const formatted = formatSocialProfilesList(merged);
+      assert.strictEqual(formatted.length, 3);
+      assert.strictEqual(formatted[0].shortLabel, "Facebook");
+      assert.strictEqual(formatted[1].shortLabel, "X / Twitter");
+      assert.strictEqual(formatted[2].shortLabel, "TikTok");
+    });
+  });
+
+  describe("SECTION T: Vercel Serverless Stage Budgets, Strict Email TLD Hygiene & Photon BBox Precision", () => {
+    it("reserves Step 3 AI lookup budget so Step 1B and Step 2 cannot starve deep web enrichment on Vercel", () => {
+      const searchBudgets = computeDeepLookupStageBudgets(18000, true);
+      assert.ok(searchBudgets.aiReserveMs >= 8000, "Vercel /api/search must reserve >=8s for Step 3 AI lookup");
+      assert.ok(searchBudgets.preAiWindowMs >= 2500 && searchBudgets.preAiWindowMs < 18000);
+
+      const enrichBudgets = computeDeepLookupStageBudgets(32000, true);
+      assert.ok(enrichBudgets.aiReserveMs >= 14000, "Vercel /api/enrich-contacts must reserve >=14s for Step 3 AI lookup & follow-up scrapes");
+      assert.ok(enrichBudgets.preAiWindowMs >= 12000, "Vercel /api/enrich-contacts must give Step 1B/2 >=12s before AI stage");
+
+      const noAiBudgets = computeDeepLookupStageBudgets(18000, false);
+      assert.strictEqual(noAiBudgets.aiReserveMs, 0);
+      assert.strictEqual(noAiBudgets.preAiWindowMs, 18000);
+    });
+
+    it("rejects false-positive text handles like Pub@B.D.Riley while preserving authentic global TLDs", () => {
+      assert.strictEqual(sanitizeAuthenticEmail("Pub@B.D.Riley", "B.D. Riley Irish Pub"), undefined);
+      assert.strictEqual(sanitizeAuthenticEmail("Meet@Dr.J.Smith", "Smith Clinic"), undefined);
+      assert.strictEqual(sanitizeAuthenticEmail("doc@notes.md"), undefined);
+      assert.strictEqual(sanitizeAuthenticEmail("info@example..com"), undefined);
+
+      assert.strictEqual(sanitizeAuthenticEmail("hello@bdrileys.com", "B.D. Riley"), "hello@bdrileys.com");
+      assert.strictEqual(sanitizeAuthenticEmail("enquiries@mbabanebuilders.co.sz"), "enquiries@mbabanebuilders.co.sz");
+      assert.strictEqual(sanitizeAuthenticEmail("partners@citycounsel.legal"), "partners@citycounsel.legal");
+      assert.strictEqual(sanitizeAuthenticEmail("bookings@sydneyharbour.com.au"), "bookings@sydneyharbour.com.au");
+    });
+
+    it("wires all Vercel API entrypoints through invokeExpressApp with Buffer-safe parsing and awaits HTTP completion", () => {
+      for (const apiFile of [
+        "api/search.ts",
+        "api/discover-prospects.ts",
+        "api/enrich-contacts.ts",
+        "api/send-demo-website.ts",
+        "api/index.ts"
+      ]) {
+        const src = fs.readFileSync(path.resolve(process.cwd(), apiFile), "utf-8");
+        assert.ok(src.includes("invokeExpressApp(req, res)"), `${apiFile} must delegate via invokeExpressApp(req, res)`);
+      }
+
+      const lookupSrc = fs.readFileSync(path.resolve(process.cwd(), "server/services/contactLookupService.ts"), "utf-8");
+      assert.ok(lookupSrc.includes("bboxParam"), "Photon OSM lookup must pass bbox parameter to avoid cross-continent matches");
+      assert.ok(lookupSrc.includes("isNonScrapeableRegistryUrl"), "Step 2 scrape queue must filter out non-scrapeable registry URLs");
     });
   });
 

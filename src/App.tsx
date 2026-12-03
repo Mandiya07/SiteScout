@@ -31,6 +31,7 @@ import { generateClientMockSite, resolveEffectiveCategory, getClientMockBusiness
 import { generateSecurePreviewToken, sanitizePublicPreview } from "./lib/security";
 import { toCanonicalStage, canonicalToProspectStatus } from "./lib/prospectCrm";
 import { deduplicateAndIngestBusinesses, filterOutDeletedLeads, buildLeadTombstone, matchBusinessRecord, mergeBusinessRecords } from "./lib/businessIdentity";
+import { hasAnySocialProfile, mergeSocialProfiles } from "./lib/socialProfiles";
 import {
   fetchUserBusinesses,
   saveBusinessRecord,
@@ -906,9 +907,10 @@ export default function App() {
     emailsDiscovered: number;
     phonesDiscovered: number;
     websitesDiscovered: number;
+    socialProfilesDiscovered: number;
   }> => {
     if (!targets || targets.length === 0) {
-      return { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      return { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0, socialProfilesDiscovered: 0 };
     }
 
     const response = await authedFetch("/api/enrich-contacts", {
@@ -949,6 +951,11 @@ export default function App() {
         const nextWeb = match.websiteUrl || existing.websiteUrl;
         const hasEmail = Boolean(nextEmail && String(nextEmail).includes("@"));
         const hasPhone = Boolean(nextPhone && nextPhone !== "Unlisted");
+        const nextSocial = mergeSocialProfiles(
+          existing.socialProfiles || existing.presence?.socialProfiles,
+          match.socialProfiles || match.presence?.socialProfiles
+        );
+        const hasSocialNow = hasAnySocialProfile(nextSocial);
 
         const hasWeb = Boolean(
           match.presence?.hasWebsite ??
@@ -959,8 +966,9 @@ export default function App() {
         const basePresence: Business["presence"] = {
           hasWebsite: hasWeb,
           hasEmail,
-          facebookStatus: existing.presence?.facebookStatus || match.presence?.facebookStatus || "none",
-          instagramStatus: existing.presence?.instagramStatus || match.presence?.instagramStatus || "none",
+          facebookStatus: nextSocial?.facebook ? "active" : (existing.presence?.facebookStatus || match.presence?.facebookStatus || "none"),
+          instagramStatus: nextSocial?.instagram ? "active" : (existing.presence?.instagramStatus || match.presence?.instagramStatus || "none"),
+          ...(hasSocialNow ? { socialProfiles: nextSocial } : {}),
           googleProfileQuality: existing.presence?.googleProfileQuality || match.presence?.googleProfileQuality || "fair",
           reviewCountStatus: existing.presence?.reviewCountStatus || match.presence?.reviewCountStatus || "few",
           photosStatus: existing.presence?.photosStatus || match.presence?.photosStatus || (hasWeb ? "sufficient" : "missing"),
@@ -974,6 +982,7 @@ export default function App() {
           email: nextEmail,
           phone: nextPhone,
           websiteUrl: nextWeb,
+          ...(hasSocialNow ? { socialProfiles: nextSocial } : {}),
           sourceUrl: match.sourceUrl || existing.sourceUrl,
           presence: {
             ...basePresence,
@@ -981,6 +990,9 @@ export default function App() {
             ...(match.presence || {}),
             hasWebsite: hasWeb,
             hasEmail,
+            ...(hasSocialNow ? { socialProfiles: nextSocial } : {}),
+            ...(nextSocial?.facebook ? { facebookStatus: "active" } : {}),
+            ...(nextSocial?.instagram ? { instagramStatus: "active" } : {}),
             websiteUrl: nextWeb || existing.presence?.websiteUrl,
             contactCompleteness: hasEmail && hasPhone ? "complete" : (hasEmail || hasPhone ? "partial" : "missing")
           },
@@ -1010,7 +1022,8 @@ export default function App() {
       businesses: enrichedList,
       emailsDiscovered: Number(data.emailsDiscovered || 0),
       phonesDiscovered: Number(data.phonesDiscovered || 0),
-      websitesDiscovered: Number(data.websitesDiscovered || 0)
+      websitesDiscovered: Number(data.websitesDiscovered || 0),
+      socialProfilesDiscovered: Number(data.socialProfilesDiscovered || 0)
     };
   };
 

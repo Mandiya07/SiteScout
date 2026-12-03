@@ -10,6 +10,7 @@ import { Business, SearchFilters, DigitalDeficitAudit, GeneratedSite } from '../
 import { SearchHistorySidebar } from './SearchHistorySidebar';
 import { hasAuthenticBusinessEmail } from '../lib/searchNormalization';
 import { deduplicateAndIngestBusinesses } from '../lib/businessIdentity';
+import { formatSocialProfilesList, getSocialProfilesForBusiness, hasAnySocialProfile } from '../lib/socialProfiles';
 
 interface BusinessFinderProps {
   businesses: Business[];
@@ -27,6 +28,7 @@ interface BusinessFinderProps {
     emailsDiscovered: number;
     phonesDiscovered: number;
     websitesDiscovered: number;
+    socialProfilesDiscovered?: number;
   } | void>;
 }
 
@@ -198,7 +200,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
         noWebsite: !biz.presence?.hasWebsite,
         outdatedWebsite: false,
         noGooglePresence: biz.presence?.googleProfileQuality === 'poor',
-        noSocialMedia: biz.presence?.facebookStatus === 'none' && biz.presence?.instagramStatus === 'none',
+        noSocialMedia: !hasAnySocialProfile(getSocialProfilesForBusiness(biz)) && biz.presence?.facebookStatus === 'none' && biz.presence?.instagramStatus === 'none',
         poorBranding: biz.presence?.photosStatus === 'missing' || biz.presence?.photosStatus === 'outdated',
         noWhatsappCta: true,
         noOnlineCatalogue: !biz.presence?.hasWebsite,
@@ -285,9 +287,10 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
     if (filteredAndSortedBusinesses.length === 0) return;
 
     if (format === 'csv') {
-      const headers = ["Business Name", "Category", "Address", "Phone", "Email", "Data Classification", "Rating", "Deficits Identified", "Opportunity Score", "Primary Gaps"];
+      const headers = ["Business Name", "Category", "Address", "Phone", "Email", "Facebook", "X (Twitter)", "TikTok", "Instagram", "Data Classification", "Rating", "Deficits Identified", "Opportunity Score", "Primary Gaps"];
       const rows = filteredAndSortedBusinesses.map(b => {
         const defs = getBusinessDeficits(b);
+        const socials = getSocialProfilesForBusiness(b);
         const gaps = Object.entries(defs)
           .filter(([_, val]) => val)
           .map(([key]) => DEFICIT_DEFINITIONS.find(d => d.key === key)?.label || key)
@@ -299,6 +302,10 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
           `"${b.address.replace(/"/g, '""')}"`,
           `"${b.phone || "Unlisted"}"`,
           `"${b.email || "Unlisted"}"`,
+          `"${socials.facebook || ""}"`,
+          `"${socials.twitter || ""}"`,
+          `"${socials.tiktok || ""}"`,
+          `"${socials.instagram || ""}"`,
           `"LIVE_VERIFIED_DIRECTORY"`,
           b.rating,
           b.deficitCount ?? Object.values(defs).filter(Boolean).length,
@@ -318,6 +325,10 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
     } else if (format === 'text') {
       const textSummary = filteredAndSortedBusinesses.map((b, idx) => {
         const defs = getBusinessDeficits(b);
+        const socialEntries = formatSocialProfilesList(getSocialProfilesForBusiness(b));
+        const socialLine = socialEntries.length > 0
+          ? `\n   🌐 Social Pages: ${socialEntries.map(s => `${s.label}: ${s.url}`).join(" | ")}`
+          : "";
         const activeDefs = Object.entries(defs)
           .filter(([_, val]) => val)
           .map(([k]) => DEFICIT_DEFINITIONS.find(d => d.key === k)?.label)
@@ -326,7 +337,8 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
         return `${idx + 1}. [Verified] ${b.name} (${b.category})\n` +
                `   📍 Address: ${b.address}\n` +
                `   📞 Phone: ${b.phone || "Unlisted"}\n` +
-               `   ✉️ Email: ${b.email || "Unlisted"}\n` +
+               `   ✉️ Email: ${b.email || "Unlisted"}` +
+               `${socialLine}\n` +
                `   ⭐ Rating: ${b.rating} ★ (${b.reviewsCount} reviews)\n` +
                `   ⚠️ Digital Deficits (${activeDefs.length}): ${activeDefs.join(", ")}\n` +
                `   💡 Opportunity Score: ${b.presenceScore || 40}/100`;
@@ -340,10 +352,19 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
 
   const handleBatchDeepContactLookup = async () => {
     if (!onDeepLookupContacts || enrichingBatch) return;
-    const missingTargets = filteredAndSortedBusinesses.filter(
+    const missingContactTargets = filteredAndSortedBusinesses.filter(
       b => !hasAuthenticBusinessEmail(b) || !b.phone || b.phone === 'Unlisted'
     );
-    const targets = (missingTargets.length > 0 ? missingTargets : paginatedBusinesses).slice(0, 20);
+    const missingSocialTargets = filteredAndSortedBusinesses.filter(
+      b => !hasAnySocialProfile(getSocialProfilesForBusiness(b))
+    );
+    const targetPool =
+      missingContactTargets.length > 0
+        ? missingContactTargets
+        : missingSocialTargets.length > 0
+        ? missingSocialTargets
+        : paginatedBusinesses;
+    const targets = targetPool.slice(0, 20);
     if (targets.length === 0) return;
 
     setEnrichingBatch(true);
@@ -354,19 +375,20 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
         country: filters.country,
         category: filters.category
       });
-      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0, socialProfilesDiscovered: 0 };
       const emailsFound = stats.emailsDiscovered || 0;
       const phonesFound = stats.phonesDiscovered || 0;
       const websitesFound = stats.websitesDiscovered || 0;
-      if (emailsFound > 0 || phonesFound > 0 || websitesFound > 0) {
+      const socialsFound = stats.socialProfilesDiscovered || 0;
+      if (emailsFound > 0 || phonesFound > 0 || websitesFound > 0 || socialsFound > 0) {
         setLookupFeedback({
           type: 'success',
-          text: `Deep contact lookup complete across ${targets.length} leads: ${emailsFound} email(s), ${phonesFound} phone(s), and ${websitesFound} website(s) discovered.`
+          text: `Deep contact lookup complete across ${targets.length} leads: ${emailsFound} email(s), ${phonesFound} phone(s), ${socialsFound} social page(s), and ${websitesFound} website(s) discovered.`
         });
       } else {
         setLookupFeedback({
           type: 'info',
-          text: `Deep lookup checked registries and web sources for ${targets.length} leads; no additional public contacts were indexed.`
+          text: `Deep lookup checked registries and web sources for ${targets.length} leads; no additional public contacts or social pages were indexed.`
         });
       }
     } catch (err: any) {
@@ -389,18 +411,19 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
         country: filters.country,
         category: filters.category
       });
-      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0, socialProfilesDiscovered: 0 };
       const emailsFound = stats.emailsDiscovered || 0;
       const phonesFound = stats.phonesDiscovered || 0;
-      if (emailsFound > 0 || phonesFound > 0) {
+      const socialsFound = stats.socialProfilesDiscovered || 0;
+      if (emailsFound > 0 || phonesFound > 0 || socialsFound > 0) {
         setLookupFeedback({
           type: 'success',
-          text: `Found updated contact details for ${biz.name} (${emailsFound} email, ${phonesFound} phone).`
+          text: `Found updated contact details for ${biz.name} (${emailsFound} email, ${phonesFound} phone, ${socialsFound} social page(s)).`
         });
       } else {
         setLookupFeedback({
           type: 'info',
-          text: `Checked registries & public pages for ${biz.name}; no new contact details published.`
+          text: `Checked registries & public pages for ${biz.name}; no new contact details or social pages published.`
         });
       }
     } catch (err: any) {
@@ -806,7 +829,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                     onClick={handleBatchDeepContactLookup}
                     disabled={enrichingBatch}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 px-3 py-1.5 text-xs font-bold text-white shadow-sm transition-colors cursor-pointer"
-                    title="Deep lookup real emails and phone numbers from official trade registries, business websites, and web search"
+                    title="Deep lookup real emails, phone numbers, Facebook, X (Twitter), and TikTok pages from official directories, business websites, and web search"
                   >
                     {enrichingBatch ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1047,6 +1070,27 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                                   <Mail className="h-3 w-3 shrink-0 text-slate-300 dark:text-slate-600" /> No public email listed (Unlisted)
                                 </p>
                               )}
+                              {(() => {
+                                const socialEntries = formatSocialProfilesList(getSocialProfilesForBusiness(biz));
+                                if (socialEntries.length === 0) return null;
+                                return (
+                                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                                    {socialEntries.map((item) => (
+                                      <a
+                                        key={item.key}
+                                        href={item.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        title={`Open verified ${item.label} page (${item.url})`}
+                                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-blue-700 dark:hover:text-blue-300 transition-colors"
+                                      >
+                                        <span>{item.shortLabel}</span>
+                                        <ExternalLink className="h-2.5 w-2.5 opacity-70" />
+                                      </a>
+                                    ))}
+                                  </div>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>
@@ -1145,13 +1189,13 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                           );
                           return (
                             <div className="inline-flex flex-col sm:flex-row items-end sm:items-center gap-2 justify-end">
-                              {onDeepLookupContacts && (!hasAuthenticBusinessEmail(biz) || !biz.phone || biz.phone === "Unlisted") && (
+                              {onDeepLookupContacts && (!hasAuthenticBusinessEmail(biz) || !biz.phone || biz.phone === "Unlisted" || !hasAnySocialProfile(getSocialProfilesForBusiness(biz))) && (
                                 <button
                                   type="button"
                                   disabled={enrichingRowId === biz.id}
                                   onClick={() => handleSingleDeepContactLookup(biz)}
                                   className="inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-all cursor-pointer disabled:opacity-60"
-                                  title="Deep lookup public email & phone from official directories and web pages"
+                                  title="Deep lookup public email, phone, Facebook, X (Twitter), and TikTok pages from official directories and web pages"
                                 >
                                   {enrichingRowId === biz.id ? (
                                     <Loader2 className="h-3.5 w-3.5 animate-spin" />

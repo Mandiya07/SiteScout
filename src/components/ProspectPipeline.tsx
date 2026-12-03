@@ -27,6 +27,7 @@ import {
 } from "../lib/prospectQualification";
 import { buildProspectContactProfile } from "../lib/prospectContactValidation";
 import { deduplicateAndIngestBusinesses } from "../lib/businessIdentity";
+import { formatSocialProfilesList, getSocialProfilesForBusiness, hasAnySocialProfile } from "../lib/socialProfiles";
 
 interface ProspectPipelineProps {
   prospects: Business[];
@@ -61,6 +62,7 @@ interface ProspectPipelineProps {
     emailsDiscovered: number;
     phonesDiscovered: number;
     websitesDiscovered: number;
+    socialProfilesDiscovered?: number;
   } | void>;
   userSites: GeneratedSite[];
   userId?: string;
@@ -283,16 +285,17 @@ export default function ProspectPipeline({
     setEnrichingBizId(biz.id);
     try {
       const res = await onDeepLookupContacts([biz], { category: biz.category });
-      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0, socialProfilesDiscovered: 0 };
       const emailsFound = stats.emailsDiscovered || 0;
       const phonesFound = stats.phonesDiscovered || 0;
+      const socialsFound = stats.socialProfilesDiscovered || 0;
       setQuickSendFeedback(prev => ({
         ...prev,
         [biz.id]: {
           type: "success",
-          text: emailsFound > 0 || phonesFound > 0
-            ? `Deep lookup found ${emailsFound} email(s) and ${phonesFound} phone(s).`
-            : "Checked official registries & web sources; no new contact details found."
+          text: emailsFound > 0 || phonesFound > 0 || socialsFound > 0
+            ? `Deep lookup found ${emailsFound} email(s), ${phonesFound} phone(s), and ${socialsFound} social page(s).`
+            : "Checked official registries & web sources; no new contact or social details found."
         }
       }));
     } catch (err: any) {
@@ -307,20 +310,24 @@ export default function ProspectPipeline({
 
   const handleDeepLookupMissingPipeline = async () => {
     if (!onDeepLookupContacts || enrichingPipelineBatch) return;
-    const missing = filteredProspects
-      .filter(b => !b.email || !b.email.includes("@") || !b.phone || b.phone === "Unlisted")
-      .slice(0, 20);
+    const missingContact = filteredProspects.filter(
+      b => !b.email || !b.email.includes("@") || !b.phone || b.phone === "Unlisted"
+    );
+    const missingSocial = filteredProspects.filter(
+      b => !hasAnySocialProfile(getSocialProfilesForBusiness(b))
+    );
+    const missing = (missingContact.length > 0 ? missingContact : missingSocial).slice(0, 20);
     if (missing.length === 0) {
-      setPipelineLookupNotice("All visible prospects already list email and phone contact details.");
+      setPipelineLookupNotice("All visible prospects already list email, phone, and social page links.");
       return;
     }
     setEnrichingPipelineBatch(true);
     setPipelineLookupNotice(null);
     try {
       const res = await onDeepLookupContacts(missing);
-      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0 };
+      const stats = res || { businesses: [], emailsDiscovered: 0, phonesDiscovered: 0, websitesDiscovered: 0, socialProfilesDiscovered: 0 };
       setPipelineLookupNotice(
-        `Deep lookup scanned ${missing.length} prospects: ${stats.emailsDiscovered || 0} email(s) and ${stats.phonesDiscovered || 0} phone(s) discovered.`
+        `Deep lookup scanned ${missing.length} prospects: ${stats.emailsDiscovered || 0} email(s), ${stats.phonesDiscovered || 0} phone(s), and ${stats.socialProfilesDiscovered || 0} social page(s) discovered.`
       );
     } catch (err: any) {
       setPipelineLookupNotice(err?.message || "Deep contact lookup failed.");
@@ -425,20 +432,20 @@ export default function ProspectPipeline({
             <CheckCircle2 className="w-3.5 h-3.5" />
             Verified Live Pipeline ({realProspects.length} Prospects)
           </span>
-          {onDeepLookupContacts && realProspects.some(b => !b.email || !b.email.includes("@") || !b.phone || b.phone === "Unlisted") && (
+          {onDeepLookupContacts && realProspects.some(b => !b.email || !b.email.includes("@") || !b.phone || b.phone === "Unlisted" || !hasAnySocialProfile(getSocialProfilesForBusiness(b))) && (
             <button
               type="button"
               disabled={enrichingPipelineBatch}
               onClick={handleDeepLookupMissingPipeline}
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white shadow-xs transition-colors cursor-pointer"
-              title="Run vigorous deep lookup across registries, company sites, and web search for prospects missing email/phone"
+              title="Run vigorous deep lookup across registries, company sites, and web search for missing email, phone, Facebook, X, and TikTok pages"
             >
               {enrichingPipelineBatch ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <Radar className="w-3.5 h-3.5" />
               )}
-              <span>{enrichingPipelineBatch ? "Looking Up Contacts..." : "Deep Lookup Missing Contacts"}</span>
+              <span>{enrichingPipelineBatch ? "Looking Up Contacts..." : "Deep Lookup Missing Contacts & Social"}</span>
             </button>
           )}
           {pipelineLookupNotice && (
@@ -654,6 +661,27 @@ export default function ProspectPipeline({
                           : "No Website Discovered"}
                       </span>
                     </div>
+                    {(() => {
+                      const socialEntries = formatSocialProfilesList(getSocialProfilesForBusiness(biz));
+                      if (socialEntries.length === 0) return null;
+                      return (
+                        <div className="flex flex-wrap items-center gap-1 pt-1">
+                          {socialEntries.map((item) => (
+                            <a
+                              key={item.key}
+                              href={item.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={`Open verified ${item.label} page (${item.url})`}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-blue-700 dark:hover:text-blue-300 transition-colors"
+                            >
+                              <span>{item.shortLabel}</span>
+                              <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+                            </a>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Tripartite Opportunity & Business Quality Breakdown */}
@@ -979,21 +1007,21 @@ export default function ProspectPipeline({
                     </p>
                   )}
 
-                  {/* Deep Contact Lookup when email or phone is missing */}
-                  {onDeepLookupContacts && (!biz.email || !biz.email.includes("@") || !biz.phone || biz.phone === "Unlisted") && (
+                  {/* Deep Contact & Social Lookup when email, phone, or social links are missing */}
+                  {onDeepLookupContacts && (!biz.email || !biz.email.includes("@") || !biz.phone || biz.phone === "Unlisted" || !hasAnySocialProfile(getSocialProfilesForBusiness(biz))) && (
                     <button
                       type="button"
                       disabled={enrichingBizId === biz.id}
                       onClick={() => handleDeepLookupCard(biz)}
                       className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 transition-all cursor-pointer"
-                      title="Search trade registries, business websites, and web sources for missing email/phone"
+                      title="Search trade registries, business websites, and web sources for email, phone, Facebook, X (Twitter), and TikTok pages"
                     >
                       {enrichingBizId === biz.id ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
                       ) : (
                         <Radar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
                       )}
-                      <span>{enrichingBizId === biz.id ? "Looking Up Contacts..." : "Deep Lookup Email & Phone"}</span>
+                      <span>{enrichingBizId === biz.id ? "Looking Up Contacts..." : "Deep Lookup Contacts & Social"}</span>
                     </button>
                   )}
 

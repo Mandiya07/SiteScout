@@ -1,4 +1,5 @@
 import { BusinessTruthProfile, TruthField, BusinessEvidence, AssociationMethod, TruthLevel } from "../types";
+import { formatSocialProfilesList, getSocialProfilesForBusiness, hasAnySocialProfile } from "./socialProfiles";
 
 // URL Normalization helper
 export function normalizeUrl(urlStr: string | null | undefined): string | null {
@@ -853,22 +854,30 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
   reviewField = preserveIfStronger("reviews", reviewField);
 
   // 11. Social Links
+  const discoveredSocialProfiles = getSocialProfilesForBusiness(biz);
+  const discoveredSocialItems = formatSocialProfilesList(discoveredSocialProfiles);
+  const hasDiscoveredSocialUrls = hasAnySocialProfile(discoveredSocialProfiles);
   const hasSocial =
+    hasDiscoveredSocialUrls ||
     (presence.facebookStatus && presence.facebookStatus !== "none") ||
     (presence.instagramStatus && presence.instagramStatus !== "none") ||
     biz?.hasSocial;
   const socialRes = findEvidenceForBusiness(biz, ["socialLinks", "social"]);
+  const socialSummaryValue =
+    discoveredSocialItems.length > 0
+      ? discoveredSocialItems.map((s) => `${s.label}: ${s.url}`).join(" | ")
+      : "Active social presence";
 
   let socialField: TruthField;
   if (hasSocial && !isDemo && socialRes.evidence && (socialRes.strength === "STRONG" || socialRes.strength === "MODERATE")) {
     const dates = resolveDates("VERIFIED", "socialLinks", socialRes.evidence);
     socialField = {
-      label: "Social links", key: "socialLinks", value: "Active social presence",
+      label: "Social links", key: "socialLinks", value: socialSummaryValue,
       status: "CONFIRMED", statusText: "✓ Confirmed", level: "VERIFIED",
       notes: `Public social media profile detected on ${socialRes.evidence.title || socialRes.evidence.source || "Directory Source"}`,
       evidenceId: socialRes.evidence.id || null,
       source: socialRes.evidence.title || socialRes.evidence.source || defaultDirSource,
-      sourceUrl: socialRes.evidence.url || socialRes.evidence.sourceUrl || null,
+      sourceUrl: discoveredSocialItems[0]?.url || socialRes.evidence.url || socialRes.evidence.sourceUrl || null,
       sourceId: socialRes.evidence.sourceId || null,
       verificationMethod: determineVerificationMethod("VERIFIED", socialRes),
       retrievedAt: dates.retrievedAt,
@@ -877,10 +886,16 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
     };
   } else if (hasSocial && !isDemo) {
     socialField = {
-      label: "Social links", key: "socialLinks", value: "Active social presence",
-      status: "UNCONFIRMED", statusText: "? Unconfirmed Social", level: "UNKNOWN",
-      notes: "Social media profiles indexed without direct verification",
-      verificationMethod: null, confidence: null,
+      label: "Social links", key: "socialLinks", value: socialSummaryValue,
+      status: hasDiscoveredSocialUrls ? "CONFIRMED" : "UNCONFIRMED",
+      statusText: hasDiscoveredSocialUrls ? "✓ Confirmed" : "? Unconfirmed Social",
+      level: hasDiscoveredSocialUrls ? "VERIFIED" : "UNKNOWN",
+      notes: hasDiscoveredSocialUrls
+        ? `Public social pages detected: ${discoveredSocialItems.map((s) => s.label).join(", ")}`
+        : "Social media profiles indexed without direct verification",
+      sourceUrl: discoveredSocialItems[0]?.url || null,
+      verificationMethod: hasDiscoveredSocialUrls ? "source_match" : null,
+      confidence: hasDiscoveredSocialUrls ? 0.85 : null,
       retrievedAt: null, verifiedAt: null
     };
   } else {

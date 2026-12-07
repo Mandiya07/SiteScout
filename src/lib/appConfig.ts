@@ -103,6 +103,30 @@ export function parseAllowedOrigins(originsStr?: string, env: AppEnvironment = "
     .filter(o => o.length > 0);
 }
 
+export function extractTrustedVercelOrigins(envVars: Record<string, string | undefined>): string[] {
+  if (!envVars.VERCEL) return [];
+  const rawHosts = [
+    envVars.VERCEL_PROJECT_PRODUCTION_URL,
+    envVars.VERCEL_BRANCH_URL,
+    envVars.VERCEL_URL
+  ];
+  const origins = new Set<string>();
+  for (const raw of rawHosts) {
+    const trimmed = (raw || "").trim();
+    if (!trimmed || trimmed.includes("*") || /\s/.test(trimmed)) continue;
+    const candidateUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    try {
+      const parsed = new URL(candidateUrl);
+      if (parsed.protocol === "https:" && parsed.hostname) {
+        origins.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed host env var
+    }
+  }
+  return Array.from(origins);
+}
+
 /**
  * Validates raw environment variable dictionary against strict environment rules.
  */
@@ -133,7 +157,8 @@ export function validateServerConfig(envVars: Record<string, string | undefined>
   }
 
   // 2. Public App URL validation
-  const rawAppUrl = envVars.APP_URL || envVars.PUBLIC_APP_URL || "";
+  const trustedVercelOrigins = extractTrustedVercelOrigins(envVars);
+  const rawAppUrl = envVars.APP_URL || envVars.PUBLIC_APP_URL || trustedVercelOrigins[0] || "";
   let publicAppUrl = rawAppUrl.trim();
   const isPlaceholderUrl = publicAppUrl === "MY_APP_URL" || publicAppUrl === "https://example.com";
 
@@ -151,12 +176,18 @@ export function validateServerConfig(envVars: Record<string, string | undefined>
   // 3. Allowed Origins
   const allowedOrigins = parseAllowedOrigins(envVars.ALLOWED_ORIGINS, env).filter((o) => o !== "*");
   if (env === "production" && allowedOrigins.length === 0) {
-    // If not explicitly set in production, inherit the origin of the APP_URL
+    // If not explicitly set in production, inherit the origin of the APP_URL and platform-injected Vercel deployment URLs
     try {
       if (publicAppUrl && !isPlaceholderUrl) {
         const u = new URL(publicAppUrl);
         allowedOrigins.push(u.origin);
-      } else {
+      }
+      for (const vOrigin of trustedVercelOrigins) {
+        if (!allowedOrigins.includes(vOrigin)) {
+          allowedOrigins.push(vOrigin);
+        }
+      }
+      if (allowedOrigins.length === 0) {
         warnings.push("ALLOWED_ORIGINS is empty in production. Cross-origin requests will be restricted.");
       }
     } catch (e) {

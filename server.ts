@@ -177,7 +177,7 @@ import {
   globalWebhookTracker,
   sanitizeApiError
 } from "./server/apiSecurity";
-import { parseAllowedOrigins, normalizeEnvironment } from "./src/lib/appConfig";
+import { parseAllowedOrigins, normalizeEnvironment, extractTrustedVercelOrigins } from "./src/lib/appConfig";
 import {
   AuthenticatedUser,
   assertNoDevAuthBypassInProduction,
@@ -206,9 +206,11 @@ function resolveRuntimeCorsConfig() {
   const nodeEnv = normalizeEnvironment(process.env.NODE_ENV);
   const env = prod ? "production" : nodeEnv;
   const hasExplicitEnvOrigins = process.env.ALLOWED_ORIGINS !== undefined;
-  const allowedOrigins = hasExplicitEnvOrigins
+  const baseOrigins = hasExplicitEnvOrigins
     ? parseAllowedOrigins(process.env.ALLOWED_ORIGINS, env).filter((o) => o !== "*")
     : (serverConfig.allowedOrigins || []).filter((o) => o !== "*");
+  const vercelOrigins = hasExplicitEnvOrigins ? [] : extractTrustedVercelOrigins(process.env);
+  const allowedOrigins = Array.from(new Set([...baseOrigins, ...vercelOrigins]));
   return {
     allowedOrigins,
     isDevOrTest: !prod && !hasExplicitEnvOrigins && env === "development"
@@ -405,8 +407,11 @@ async function authenticateBearerToken(
   let dbUserRole: string | null = null;
   if (db) {
     try {
-      const userSnap = await getDoc(doc(db, "users", verification.uid));
-      if (userSnap.exists()) {
+      const userSnap = await Promise.race([
+        getDoc(doc(db, "users", verification.uid)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))
+      ]);
+      if (userSnap && userSnap.exists()) {
         const userData = userSnap.data();
         if (typeof userData?.role === "string") {
           dbUserRole = userData.role;
@@ -1192,7 +1197,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         }
         return (async () => {
           try {
-            const searchTimeoutMs = process.env.VERCEL ? 18000 : 45000;
+            const searchTimeoutMs = process.env.VERCEL ? 13000 : 45000;
             const response = await withTimeout(
               generateContentWithRetry({
                 model: "gemini-4-hydrogen",
@@ -1349,9 +1354,9 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             country,
             category,
             groundingUrls,
-            maxWebScrapes: process.env.VERCEL ? 12 : 16,
-            maxAiLookups: process.env.VERCEL ? 8 : 12,
-            timeoutBudgetMs: process.env.VERCEL ? 18000 : 28000
+            maxWebScrapes: process.env.VERCEL ? 8 : 16,
+            maxAiLookups: process.env.VERCEL ? 6 : 12,
+            timeoutBudgetMs: process.env.VERCEL ? 9500 : 28000
           })
         : {
             businesses: [] as any[],

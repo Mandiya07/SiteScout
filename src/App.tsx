@@ -1074,11 +1074,22 @@ export default function App() {
                 primaryBlockedByAuthOrQuota = true;
               }
             }
-          } else if (response.status === 429 || response.status === 401 || response.status === 403) {
-            primaryBlockedByAuthOrQuota = true;
+          } else if (!response.ok) {
+            const rawErrText = await response.text().catch(() => "");
+            const cleanText = rawErrText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 180);
+            primaryErrorData = {
+              error: `Search request failed (HTTP ${response.status})${cleanText ? `: ${cleanText}` : "."}`,
+              status: response.status
+            };
+            if (response.status === 429 || response.status === 401 || response.status === 403) {
+              primaryBlockedByAuthOrQuota = true;
+            }
           }
-        } catch (primaryErr) {
+        } catch (primaryErr: any) {
           console.log("[TriggerSearch] Primary endpoint /api/search notice:", primaryErr);
+          if (!primaryErrorData && primaryErr?.message) {
+            primaryErrorData = { error: primaryErr.message };
+          }
         }
 
         // 2. Secondary Attempt: /api/discover-prospects
@@ -1090,14 +1101,22 @@ export default function App() {
               body: JSON.stringify(filters)
             });
 
+            const contentType = secondaryResponse.headers.get("content-type");
             if (secondaryResponse.ok) {
-              const contentType = secondaryResponse.headers.get("content-type");
               if (contentType && contentType.includes("application/json")) {
                 const secData = await secondaryResponse.json();
-                if (secData && (Array.isArray(secData.businesses) && secData.businesses.length > 0 || !data)) {
+                if (secData && ((Array.isArray(secData.businesses) && secData.businesses.length > 0) || !data)) {
                   data = secData;
                 }
               }
+            } else if (!primaryErrorData) {
+              if (contentType && contentType.includes("application/json")) {
+                primaryErrorData = await secondaryResponse.json().catch(() => null);
+              }
+              if (!primaryErrorData) {
+                primaryErrorData = { error: `Discovery endpoint failed (HTTP ${secondaryResponse.status}).` };
+              }
+              if (!primaryHttpStatus) primaryHttpStatus = secondaryResponse.status;
             }
           } catch (secondaryErr) {
             console.log("[TriggerSearch] Secondary endpoint /api/discover-prospects notice:", secondaryErr);

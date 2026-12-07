@@ -80,7 +80,7 @@ export async function generateContentWithRetry(params: any, maxRetries = 2, init
   let delay = initialDelayMs;
   let lastError: any = null;
   const originalModel = params.model || "gemini-4-hydrogen";
-  const candidateModels = [originalModel, "gemini-4-hydrogen", "gemini-3.1-flash-lite"];
+  const candidateModels = [originalModel, "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-2.5-flash"];
   const modelsToTry = Array.from(new Set(candidateModels));
 
   for (const modelName of modelsToTry) {

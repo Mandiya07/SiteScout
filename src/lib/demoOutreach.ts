@@ -74,8 +74,17 @@ export function triggerProtocolHandoff(url: string | undefined, channel: "email"
 
 export async function dispatchDemoWebsite(
   endpoint: string,
-  payload: SendDemoPayload
+  payload: SendDemoPayload & { isDemo?: boolean; dataType?: string; recordClassification?: string }
 ): Promise<SendDemoResult> {
+  if (
+    payload.isDemo === true ||
+    payload.dataType === "demo" ||
+    payload.recordClassification === "SIMULATED" ||
+    (typeof payload.businessId === "string" && (payload.businessId.startsWith("demo-") || payload.businessId.startsWith("demo_")))
+  ) {
+    throw new Error("SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot trigger real outreach dispatch.");
+  }
+
   const { protocolUrl, recipient } = buildLocalProtocolUrl(payload);
   const appLabel =
     payload.channel === "email"

@@ -1,0 +1,86 @@
+{
+  "backupId": "bck_production_2026-12-06T03-28-19-225Z_79aca226",
+  "version": "1.0.0",
+  "environment": "production",
+  "createdAt": "2026-12-06T03:28:19.225Z",
+  "retentionDays": 90,
+  "retentionExpiryDate": "2027-03-06T03:28:19.225Z",
+  "checksumSha256": "9a489ef1b1678402841357ecebc5941f4e3b3769048c28fea5c7d2750ecd4d49",
+  "creator": {
+    "uid": "admin_auto",
+    "displayName": "Automated Backup Daemon",
+    "role": "ADMIN"
+  },
+  "summary": {
+    "customerAccountsCount": 0,
+    "businessesCount": 1,
+    "crmStagesCount": 1,
+    "websiteProjectsCount": 0,
+    "proposalsCount": 0,
+    "invoicesCount": 0,
+    "paymentsCount": 0,
+    "subscriptionsCount": 0,
+    "billingEventsCount": 0,
+    "supportTicketsCount": 0,
+    "auditLogsCount": 0,
+    "hasUserPreferences": false,
+    "totalEntities": 2
+  },
+  "data": {
+    "customerAccounts": [],
+    "businesses": [
+      {
+        "name": "Eswatini Precision Engineering",
+        "category": "Construction",
+        "address": "Mbabane",
+        "phone": "+268 7600 8811",
+        "reviewsCount": 22,
+        "rating": 4.8,
+        "presence": {
+          "hasWebsite": false,
+          "hasEmail": false,
+          "facebookStatus": "none",
+          "instagramStatus": "none",
+          "googleProfileQuality": "poor",
+          "reviewCountStatus": "few",
+          "photosStatus": "missing",
+          "descriptionQuality": "poor",
+          "openingHoursStatus": "missing",
+          "contactCompleteness": "partial"
+        },
+        "description": "Precision steel fabrication",
+        "verificationState": "CANDIDATE",
+        "salesStage": "WON",
+        "previewApprovalStatus": "PENDING",
+        "contractStatus": "NOT_SENT",
+        "paymentStatus": "UNPAID",
+        "dealOutcome": "OPEN",
+        "userId": "admin_user",
+        "ownerId": "admin_user",
+        "createdAt": "2026-12-06T03:28:19.223Z",
+        "updatedAt": "2026-12-06T03:28:19.224Z",
+        "id": "bck_test_biz_01",
+        "isDemo": false,
+        "dataType": "real",
+        "version": 1,
+        "evidenceList": [],
+        "recordClassification": "REQUIRES_REVIEW",
+        "pipelineEligibility": "REQUIRES_REVIEW",
+        "reviewState": "PENDING",
+        "saveState": "SYNC_PENDING"
+      }
+    ],
+    "crmStages": [
+      {
+        "businessId": "bck_test_biz_01",
+        "stage": "WON",
+        "updatedAt": "2026-12-06T03:28:19.224Z"
+      }
+    ],
+    "websiteProjects": [],
+    "subscriptions": [],
+    "billingEvents": [],
+    "supportTickets": [],
+    "auditLogs": []
+  }
+}

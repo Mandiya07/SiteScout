@@ -28,6 +28,8 @@ import {
 import { buildProspectContactProfile } from "../lib/prospectContactValidation";
 import { deduplicateAndIngestBusinesses } from "../lib/businessIdentity";
 import { formatSocialProfilesList, getSocialProfilesForBusiness, hasAnySocialProfile } from "../lib/socialProfiles";
+import { isExplicitlyUnreviewedForPipeline, isSimulatedBusinessRecord } from "../lib/businessTruth";
+import { hasAuthenticBusinessEmail } from "../lib/searchNormalization";
 
 interface ProspectPipelineProps {
   prospects: Business[];
@@ -106,7 +108,7 @@ export default function ProspectPipeline({
   const [activityDrawerBiz, setActivityDrawerBiz] = useState<Business | null>(null);
 
   const isDemoBiz = (biz: Business) => {
-    return biz.isDemo === true || biz.dataType === "demo" || biz.evidence?.verificationStatus === "sample_demo";
+    return isSimulatedBusinessRecord(biz);
   };
 
   const realProspects = useMemo(
@@ -133,6 +135,32 @@ export default function ProspectPipeline({
   }, [realProspects, selectedStatus, qualificationFilter, searchTerm, sortBy]);
 
   const handleStageChange = (business: Business, newStage: CanonicalSalesStage) => {
+    if (isSimulatedBusinessRecord(business)) {
+      setQuickSendFeedback(prev => ({
+        ...prev,
+        [business.id]: {
+          type: "error",
+          text: "SIMULATED — NOT A REAL BUSINESS: Demo records cannot advance in the genuine prospect pipeline."
+        }
+      }));
+      return;
+    }
+
+    const reviewGate = isExplicitlyUnreviewedForPipeline(business);
+    if (
+      reviewGate.blocked &&
+      ["PREVIEW_SENT", "ENGAGED", "PROPOSAL_SENT", "NEGOTIATION", "WON"].includes(newStage)
+    ) {
+      setQuickSendFeedback(prev => ({
+        ...prev,
+        [business.id]: {
+          type: "error",
+          text: reviewGate.reason || "Complete owner review in the Review Queue before advancing to outreach or won stages."
+        }
+      }));
+      return;
+    }
+
     if (newStage === "WON") {
       const confirmWon = window.confirm(
         `Are you sure you want to mark deal "${business.name}" as CLOSED / WON? This is an explicit closure action.`
@@ -534,6 +562,8 @@ export default function ProspectPipeline({
             );
             const oppScore = scoreExplanation.totalScore;
             const qualResult = biz.qualificationResult || evaluateProspectQualification(biz, scoreExplanation);
+            const reviewGate = isExplicitlyUnreviewedForPipeline(biz);
+            const requiresReviewGate = reviewGate.blocked;
 
             return (
               <div 
@@ -705,6 +735,31 @@ export default function ProspectPipeline({
                       </span>
                     </div>
                   </div>
+
+                  {scoreExplanation.separatedScores && (
+                    <div
+                      onClick={() => setScoreModalBiz(biz)}
+                      className="mt-2 grid grid-cols-4 gap-1 text-[10px] cursor-pointer"
+                      title="Click to inspect all 4 separated scoring dimensions"
+                    >
+                      <div className="px-1.5 py-1 rounded bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-center">
+                        <div className="text-[9px] text-slate-400 font-semibold">Discovery</div>
+                        <div className="font-bold text-slate-700 dark:text-slate-200">{scoreExplanation.separatedScores.discoveryPotential}</div>
+                      </div>
+                      <div className="px-1.5 py-1 rounded bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-center">
+                        <div className="text-[9px] text-slate-400 font-semibold">Evidence</div>
+                        <div className="font-bold text-slate-700 dark:text-slate-200">{scoreExplanation.separatedScores.evidenceConfidence}</div>
+                      </div>
+                      <div className="px-1.5 py-1 rounded bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-center">
+                        <div className="text-[9px] text-slate-400 font-semibold">Web Need</div>
+                        <div className="font-bold text-slate-700 dark:text-slate-200">{scoreExplanation.separatedScores.websiteOpportunity}</div>
+                      </div>
+                      <div className="px-1.5 py-1 rounded bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800 text-center">
+                        <div className="text-[9px] text-slate-400 font-semibold">Qual</div>
+                        <div className="font-bold text-slate-700 dark:text-slate-200">{scoreExplanation.separatedScores.commercialQualification}</div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* 4 Separated Lifecycle Dimensions Strip (Micro-Phase 8D) */}
                   <div className="mt-3 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-800 space-y-1.5 text-[10px]">
@@ -887,6 +942,25 @@ export default function ProspectPipeline({
                   </div>
                 </div>
 
+                {/* Owner Review Gate Banner */}
+                {requiresReviewGate && (
+                  <div className="mt-3 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      <span>Review Required before Outreach / Conversion</span>
+                    </div>
+                    {onOpenReviewQueue && (
+                      <button
+                        type="button"
+                        onClick={onOpenReviewQueue}
+                        className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-500 text-white text-[10px] font-bold shrink-0 cursor-pointer"
+                      >
+                        Review Queue
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {/* Bottom Action Triggers */}
                 <div className="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 space-y-2">
                   <div className="flex items-center gap-1.5 w-full">
@@ -903,18 +977,20 @@ export default function ProspectPipeline({
                     {site ? (
                       <>
                         <button
-                          onClick={() => onOpenSalesAssistant(biz)}
-                          className="flex-1 flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-blue-50 hover:bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:hover:bg-blue-900/60 dark:text-blue-300 transition-colors cursor-pointer"
-                          title="Open AI Sales outreach playbooks (WhatsApp / Email / Script)"
+                          disabled={requiresReviewGate}
+                          onClick={() => !requiresReviewGate && onOpenSalesAssistant(biz)}
+                          className="flex-1 flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-blue-50 hover:bg-blue-100 text-blue-700 dark:bg-blue-950/60 dark:hover:bg-blue-900/60 dark:text-blue-300 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          title={requiresReviewGate ? (reviewGate.reason || "Complete owner review first") : "Open AI Sales outreach playbooks (WhatsApp / Email / Script)"}
                         >
                           <MessageSquare className="w-3.5 h-3.5" />
                           Outreach
                         </button>
 
                         <button
-                          onClick={() => onOpenProposal(biz)}
-                          className="py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
-                          title="Generate client proposal & quote"
+                          disabled={requiresReviewGate}
+                          onClick={() => !requiresReviewGate && onOpenProposal(biz)}
+                          className="py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-300 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                          title={requiresReviewGate ? (reviewGate.reason || "Complete owner review first") : "Generate client proposal & quote"}
                         >
                           <FileText className="w-3.5 h-3.5" />
                         </button>
@@ -977,10 +1053,10 @@ export default function ProspectPipeline({
                   {site && ((biz.email && biz.email.includes("@")) || (site.contactPage?.email && site.contactPage.email.includes("@"))) && (
                     <button
                       type="button"
-                      onClick={() => handleQuickSendDemoEmail(biz, site)}
-                      disabled={sendingDemoBizId === biz.id}
-                      className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white transition-all cursor-pointer shadow-xs"
-                      title={`Send generated demo website directly to ${biz.email || site.contactPage?.email}`}
+                      onClick={() => !requiresReviewGate && handleQuickSendDemoEmail(biz, site)}
+                      disabled={sendingDemoBizId === biz.id || requiresReviewGate}
+                      className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 disabled:cursor-not-allowed text-white transition-all cursor-pointer shadow-xs"
+                      title={requiresReviewGate ? (reviewGate.reason || "Complete owner review first") : (hasAuthenticBusinessEmail(biz) ? `Send generated demo website directly to ${biz.email || site.contactPage?.email}` : `Send demo website directly to ${biz.email || site.contactPage?.email}`)}
                     >
                       {sendingDemoBizId === biz.id ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -988,7 +1064,9 @@ export default function ProspectPipeline({
                         <Send className="w-3.5 h-3.5" />
                       )}
                       <span className="truncate">
-                        {sendingDemoBizId === biz.id
+                        {requiresReviewGate
+                          ? "Review Required Before Sending Demo"
+                          : sendingDemoBizId === biz.id
                           ? "Sending Demo..."
                           : `Send Demo to ${biz.email || site.contactPage?.email}`}
                       </span>
@@ -1027,17 +1105,27 @@ export default function ProspectPipeline({
 
                   {/* AI Email Drafter based on Digital Gaps */}
                   <button
-                    onClick={() => setDraftEmailBiz(biz)}
-                    className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 dark:bg-blue-950/50 dark:hover:bg-blue-900/60 dark:text-blue-300 border border-blue-200 dark:border-blue-900 transition-all cursor-pointer shadow-xs"
-                    title="AI-powered email drafter with pre-filled subject and body based on this business's digital gaps"
+                    disabled={requiresReviewGate}
+                    onClick={() => !requiresReviewGate && setDraftEmailBiz(biz)}
+                    className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-bold bg-blue-50 hover:bg-blue-100 text-blue-700 dark:bg-blue-950/50 dark:hover:bg-blue-900/60 dark:text-blue-300 border border-blue-200 dark:border-blue-900 transition-all cursor-pointer shadow-xs disabled:opacity-45 disabled:cursor-not-allowed"
+                    title={requiresReviewGate ? (reviewGate.reason || "Complete owner review first") : "AI-powered email drafter with pre-filled subject and body based on this business's digital gaps"}
                   >
                     <Mail className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                    <span>Draft AI Outreach Email</span>
+                    <span>{requiresReviewGate ? "Review Required for Email Outreach" : "Draft AI Outreach Email"}</span>
                     <Sparkles className="w-3 h-3 text-blue-500 ml-0.5" />
                   </button>
 
                   {/* 1-Click WhatsApp Instant Pitch */}
-                  {normalizePhoneNumber(biz.phone, biz.address).length < 7 ? (
+                  {requiresReviewGate ? (
+                    <button
+                      type="button"
+                      onClick={() => onOpenReviewQueue && onOpenReviewQueue()}
+                      className="w-full flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-xl text-xs font-semibold bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 border border-amber-200 dark:border-amber-800 transition-colors cursor-pointer"
+                    >
+                      <ClipboardCheck className="w-3.5 h-3.5" />
+                      <span>Approve in Review Queue for WhatsApp Outreach</span>
+                    </button>
+                  ) : normalizePhoneNumber(biz.phone, biz.address).length < 7 ? (
                     <button
                       type="button"
                       onClick={() => onViewAudit && onViewAudit(biz)}

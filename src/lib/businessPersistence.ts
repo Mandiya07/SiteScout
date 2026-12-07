@@ -1,6 +1,6 @@
 import { doc, getDoc, setDoc, deleteDoc, collection, query, where, getDocs } from "firebase/firestore";
 import { db, auth, handleFirestoreError, OperationType } from "./firebase";
-import { Business } from "../types";
+import { Business, SaveState } from "../types";
 import {
   resolveDeterministicBusinessId,
   mergeBusinessRecords,
@@ -11,14 +11,28 @@ import {
   matchesLeadTombstone,
   filterOutDeletedLeads
 } from "./businessIdentity";
+import { isSimulatedBusinessRecord, classifyBusinessRecord } from "./businessTruth";
+import {
+  getActiveSessionUid,
+  hasSessionLifecycleStarted,
+  registerSessionClearHandler,
+  readScopedStorageJSON,
+  writeScopedStorageJSON,
+  removeScopedStorageKey,
+  assertRecordOwnership,
+  enqueuePendingSync,
+  removePendingSyncItem,
+  registerPendingSyncExecutor,
+  getPersistenceRemoteAdapter,
+  isOfflineError
+} from "./persistenceSync";
 
 /**
- * MICRO-PHASE 9B: CANONICAL BUSINESS PERSISTENCE SERVICE
- * 
+ * MICRO-PHASE 9B + 20A-2: CANONICAL BUSINESS PERSISTENCE SERVICE
+ *
  * Provides a single authoritative persistence layer for all Business and Prospect
- * operations across SiteScout AI. Eliminates fragmented, inconsistent write paths,
- * protects against accidental data loss, enforces deterministic identity, prevents
- * duplicate leads, and ensures deleted leads & sites stay permanently deleted.
+ * operations across SiteScout AI with strict per-UID account isolation,
+ * explicit remote confirmation tracking, concurrency protection, and durable sync queuing.
  */
 
 export const BUSINESS_CACHE_KEY = "sitescout_user_businesses";
@@ -26,43 +40,175 @@ export const DELETED_LEADS_CACHE_KEY = "sitescout_deleted_leads_v1";
 export const DELETED_SITES_CACHE_KEY = "sitescout_deleted_sites_v1";
 export const OFFLINE_SEARCH_CACHE_KEY = "sitescout_search_cache_v1";
 
-// In-memory runtime persistence registries for testing, node execution, and fast cache
-const memoryBusinessStore = new Map<string, Business>();
-const memoryDeletedTombstones = new Map<string, LeadTombstone>();
-const memoryDeletedSiteIds = new Set<string>();
+// Per-UID in-memory registries (strictly separated by user ID)
+const memoryBusinessByUid = new Map<string, Map<string, Business>>();
+const memoryDeletedTombstonesByUid = new Map<string, Map<string, LeadTombstone>>();
+const memoryDeletedSiteIdsByUid = new Map<string, Set<string>>();
+
+// Legacy unauthenticated node/unit-test store used ONLY when no session lifecycle is active and no userId is supplied
+const legacyBusinessStore = new Map<string, Business>();
+const legacyDeletedTombstones = new Map<string, LeadTombstone>();
+const legacyDeletedSiteIds = new Set<string>();
+
+function resolveBucketUid(explicitUserId?: string): string | null {
+  if (typeof explicitUserId === "string" && explicitUserId.trim().length > 0) {
+    return explicitUserId.trim();
+  }
+  const active = getActiveSessionUid();
+  if (active) return active;
+  if (hasSessionLifecycleStarted()) {
+    // Signed-out session: must NEVER fall back to global/legacy cache
+    return null;
+  }
+  const firebaseUid = auth?.currentUser?.uid;
+  return typeof firebaseUid === "string" && firebaseUid.trim().length > 0 ? firebaseUid.trim() : null;
+}
+
+function getOrCreateUidMap<V>(outer: Map<string, Map<string, V>>, uid: string): Map<string, V> {
+  let inner = outer.get(uid);
+  if (!inner) {
+    inner = new Map<string, V>();
+    outer.set(uid, inner);
+  }
+  return inner;
+}
+
+function getOrCreateUidSet(outer: Map<string, Set<string>>, uid: string): Set<string> {
+  let inner = outer.get(uid);
+  if (!inner) {
+    inner = new Set<string>();
+    outer.set(uid, inner);
+  }
+  return inner;
+}
+
+function clearInMemoryAccountCaches(): void {
+  memoryBusinessByUid.clear();
+  memoryDeletedTombstonesByUid.clear();
+  memoryDeletedSiteIdsByUid.clear();
+  legacyBusinessStore.clear();
+  legacyDeletedTombstones.clear();
+  legacyDeletedSiteIds.clear();
+}
+
+registerSessionClearHandler(() => {
+  clearInMemoryAccountCaches();
+});
+
+// Register durable pending-sync flush executor for businesses
+registerPendingSyncExecutor("business", async (item) => {
+  const uid = item.ownerUid;
+  const adapter = getPersistenceRemoteAdapter();
+  try {
+    if (item.operation === "delete") {
+      if (adapter?.deleteBusiness) {
+        await adapter.deleteBusiness(uid, item.entityId);
+        return { success: true };
+      }
+      if (db && auth?.currentUser && auth.currentUser.uid === uid && !item.entityId.startsWith("demo-")) {
+        await deleteDoc(doc(db, "businesses", item.entityId));
+        return { success: true };
+      }
+      return { success: false, error: "Firestore authentication unavailable for pending delete sync." };
+    }
+
+    const payload = item.payload as Business;
+    if (adapter?.saveBusiness) {
+      await adapter.saveBusiness(uid, payload);
+      return { success: true };
+    }
+    if (db && auth?.currentUser && auth.currentUser.uid === uid && !item.entityId.startsWith("demo-")) {
+      const docPayload: Record<string, any> = { ...payload, userId: uid, ownerId: payload.ownerId || uid };
+      Object.keys(docPayload).forEach((key) => {
+        if (docPayload[key] === undefined) delete docPayload[key];
+      });
+      await setDoc(doc(db, "businesses", item.entityId), docPayload, { merge: true });
+      return { success: true };
+    }
+    return { success: false, error: "Firestore authentication unavailable for pending sync." };
+  } catch (err: any) {
+    return { success: false, error: err?.message || String(err) };
+  }
+});
 
 /**
  * Clears the in-memory and local storage store (for QA testing and cache resets).
  */
-export function clearBusinessPersistenceStore(): void {
-  memoryBusinessStore.clear();
-  memoryDeletedTombstones.clear();
-  memoryDeletedSiteIds.clear();
+export function clearBusinessPersistenceStore(userId?: string): void {
+  if (userId) {
+    memoryBusinessByUid.delete(userId);
+    memoryDeletedTombstonesByUid.delete(userId);
+    memoryDeletedSiteIdsByUid.delete(userId);
+    removeScopedStorageKey(BUSINESS_CACHE_KEY, userId);
+    removeScopedStorageKey(DELETED_LEADS_CACHE_KEY, userId);
+    removeScopedStorageKey(DELETED_SITES_CACHE_KEY, userId);
+    removeScopedStorageKey(OFFLINE_SEARCH_CACHE_KEY, userId);
+    return;
+  }
+
+  clearInMemoryAccountCaches();
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.removeItem(BUSINESS_CACHE_KEY);
       localStorage.removeItem(DELETED_LEADS_CACHE_KEY);
       localStorage.removeItem(DELETED_SITES_CACHE_KEY);
     }
-  } catch (err) {
+  } catch {
     // Non-fatal
   }
 }
 
 export function isDemoRecord(b: any): boolean {
-  if (!b) return false;
-  if (b.isDemo === true) return true;
-  if (b.dataType === "demo") return true;
-  if (typeof b.id === "string" && b.id.startsWith("demo-")) return true;
-  if (b.verificationState === "DEMO") return true;
-  if (b.evidence?.verificationStatus === "sample_demo") return true;
-  return false;
+  return isSimulatedBusinessRecord(b);
 }
 
 /**
- * Retrieves all active deleted-lead tombstones from memory & localStorage.
+ * Normalizes classification tags on loaded legacy/cached/Firestore records without deleting historical data.
  */
-export function getDeletedLeadTombstones(): LeadTombstone[] {
+export function normalizeLoadedRecordClassification(b: Business): Business {
+  if (!b || typeof b !== "object") return b;
+  if (isSimulatedBusinessRecord(b)) {
+    return {
+      ...b,
+      isDemo: true,
+      dataType: "demo",
+      verificationState: "DEMO",
+      recordClassification: "SIMULATED",
+      pipelineEligibility: "DEMO_ONLY",
+      demoLabel: b.demoLabel || "SIMULATED — NOT A REAL BUSINESS"
+    };
+  }
+  const classified = classifyBusinessRecord(b);
+  return {
+    ...b,
+    recordClassification: b.recordClassification || classified.classification,
+    pipelineEligibility: b.pipelineEligibility || classified.eligibility,
+    reviewState: b.reviewState || (classified.classification === "REQUIRES_REVIEW" ? "NEEDS_REVERIFICATION" : undefined)
+  };
+}
+
+/**
+ * Retrieves all active deleted-lead tombstones from memory & UID-scoped local storage.
+ */
+export function getDeletedLeadTombstones(userId?: string): LeadTombstone[] {
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) {
+    return [];
+  }
+
+  if (bucketUid) {
+    const uidMap = getOrCreateUidMap(memoryDeletedTombstonesByUid, bucketUid);
+    const cached = readScopedStorageJSON<LeadTombstone[]>(DELETED_LEADS_CACHE_KEY, bucketUid);
+    if (Array.isArray(cached)) {
+      cached.forEach((t) => {
+        if (t && t.tombstoneId && !uidMap.has(t.tombstoneId)) {
+          uidMap.set(t.tombstoneId, t);
+        }
+      });
+    }
+    return Array.from(uidMap.values());
+  }
+
   try {
     if (typeof localStorage !== "undefined") {
       const raw = localStorage.getItem(DELETED_LEADS_CACHE_KEY);
@@ -70,33 +216,42 @@ export function getDeletedLeadTombstones(): LeadTombstone[] {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           parsed.forEach((t: LeadTombstone) => {
-            if (t && t.tombstoneId && !memoryDeletedTombstones.has(t.tombstoneId)) {
-              memoryDeletedTombstones.set(t.tombstoneId, t);
+            if (t && t.tombstoneId && !legacyDeletedTombstones.has(t.tombstoneId)) {
+              legacyDeletedTombstones.set(t.tombstoneId, t);
             }
           });
         }
       }
     }
-  } catch (err) {
+  } catch {
     // Non-fatal
   }
-  return Array.from(memoryDeletedTombstones.values());
+  return Array.from(legacyDeletedTombstones.values());
 }
 
-function setDeletedLeadTombstonesLocal(tombstones: LeadTombstone[]): void {
+function setDeletedLeadTombstonesLocal(tombstones: LeadTombstone[], userId?: string): void {
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) return;
+
   try {
     const map = new Map<string, LeadTombstone>();
-    tombstones.forEach(t => {
+    const targetMap = bucketUid
+      ? getOrCreateUidMap(memoryDeletedTombstonesByUid, bucketUid)
+      : legacyDeletedTombstones;
+
+    tombstones.forEach((t) => {
       if (t && t.tombstoneId) {
         map.set(t.tombstoneId, t);
-        memoryDeletedTombstones.set(t.tombstoneId, t);
+        targetMap.set(t.tombstoneId, t);
       }
     });
     const list = Array.from(map.values()).slice(-1000);
-    if (typeof localStorage !== "undefined") {
+    if (bucketUid) {
+      writeScopedStorageJSON(DELETED_LEADS_CACHE_KEY, list, bucketUid);
+    } else if (typeof localStorage !== "undefined") {
       localStorage.setItem(DELETED_LEADS_CACHE_KEY, JSON.stringify(list));
     }
-  } catch (err) {
+  } catch {
     // Non-fatal
   }
 }
@@ -106,52 +261,60 @@ export async function addDeletedLeadTombstone(
   userId?: string
 ): Promise<void> {
   if (!tombstone || !tombstone.tombstoneId) return;
-  const current = getDeletedLeadTombstones();
-  setDeletedLeadTombstonesLocal([...current, tombstone]);
+  const bucketUid = resolveBucketUid(userId);
+  const current = getDeletedLeadTombstones(bucketUid || undefined);
+  setDeletedLeadTombstonesLocal([...current, tombstone], bucketUid || undefined);
 
-  if (db && auth.currentUser && userId && !userId.startsWith("preview_") && !userId.startsWith("demo-")) {
+  if (db && auth?.currentUser && bucketUid && !bucketUid.startsWith("preview_") && !bucketUid.startsWith("demo-")) {
     try {
       const payload: Record<string, any> = { ...tombstone };
-      Object.keys(payload).forEach(k => {
+      Object.keys(payload).forEach((k) => {
         if (payload[k] === undefined) delete payload[k];
       });
-      await setDoc(doc(db, "users", userId, "deletedLeads", tombstone.tombstoneId), payload, { merge: true });
+      await setDoc(doc(db, "users", bucketUid, "deletedLeads", tombstone.tombstoneId), payload, { merge: true });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${userId}/deletedLeads/${tombstone.tombstoneId}`);
+      handleFirestoreError(err, OperationType.WRITE, `users/${bucketUid}/deletedLeads/${tombstone.tombstoneId}`);
     }
   }
 }
 
 export async function fetchDeletedLeadTombstones(userId?: string): Promise<LeadTombstone[]> {
-  const local = getDeletedLeadTombstones();
-  if (!userId || !db || !auth.currentUser || userId.startsWith("preview_") || userId.startsWith("demo-")) {
+  const bucketUid = resolveBucketUid(userId);
+  const local = getDeletedLeadTombstones(bucketUid || undefined);
+  if (!bucketUid || !db || !auth?.currentUser || bucketUid.startsWith("preview_") || bucketUid.startsWith("demo-")) {
     return local;
   }
 
   try {
-    const snap = await getDocs(collection(db, "users", userId, "deletedLeads"));
+    const snap = await getDocs(collection(db, "users", bucketUid, "deletedLeads"));
     const remote: LeadTombstone[] = [];
-    snap.forEach(d => {
+    snap.forEach((d) => {
       const data = d.data() as LeadTombstone;
       if (data && data.tombstoneId) remote.push(data);
     });
     if (remote.length > 0) {
-      setDeletedLeadTombstonesLocal([...local, ...remote]);
+      setDeletedLeadTombstonesLocal([...local, ...remote], bucketUid);
     }
-    return getDeletedLeadTombstones();
+    return getDeletedLeadTombstones(bucketUid);
   } catch (err) {
     console.warn("[BusinessPersistence] Failed to fetch remote deletedLeads tombstones:", err);
     return local;
   }
 }
 
-export function purgeDeletedLeadsFromOfflineSearchCache(tombstones: LeadTombstone[]): void {
+export function purgeDeletedLeadsFromOfflineSearchCache(
+  tombstones: LeadTombstone[],
+  userId?: string
+): void {
   if (!tombstones || tombstones.length === 0) return;
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) return;
+
   try {
-    if (typeof localStorage === "undefined") return;
-    const raw = localStorage.getItem(OFFLINE_SEARCH_CACHE_KEY);
-    if (!raw) return;
-    const entries = JSON.parse(raw);
+    const entries = bucketUid
+      ? readScopedStorageJSON<any[]>(OFFLINE_SEARCH_CACHE_KEY, bucketUid)
+      : (typeof localStorage !== "undefined" ? JSON.parse(localStorage.getItem(OFFLINE_SEARCH_CACHE_KEY) || "null") : null);
+
     if (!Array.isArray(entries)) return;
     const cleaned = entries
       .map((entry: any) => {
@@ -162,59 +325,90 @@ export function purgeDeletedLeadsFromOfflineSearchCache(tombstones: LeadTombston
         };
       })
       .filter((entry: any) => entry && Array.isArray(entry.businesses) && entry.businesses.length > 0);
-    localStorage.setItem(OFFLINE_SEARCH_CACHE_KEY, JSON.stringify(cleaned));
-  } catch (err) {
+
+    if (bucketUid) {
+      writeScopedStorageJSON(OFFLINE_SEARCH_CACHE_KEY, cleaned, bucketUid);
+    } else if (typeof localStorage !== "undefined") {
+      localStorage.setItem(OFFLINE_SEARCH_CACHE_KEY, JSON.stringify(cleaned));
+    }
+  } catch {
     // Non-fatal
   }
 }
 
 /**
- * Deleted Site Tombstones (ensures deleted website previews remain deleted across reloads/devices)
+ * Deleted Site Tombstones (ensures deleted website previews remain deleted per account across reloads/devices)
  */
-export function getDeletedSiteIds(): Set<string> {
+export function getDeletedSiteIds(userId?: string): Set<string> {
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) {
+    return new Set();
+  }
+
+  if (bucketUid) {
+    const uidSet = getOrCreateUidSet(memoryDeletedSiteIdsByUid, bucketUid);
+    const cached = readScopedStorageJSON<string[]>(DELETED_SITES_CACHE_KEY, bucketUid);
+    if (Array.isArray(cached)) {
+      cached.forEach((id) => {
+        if (typeof id === "string" && id.trim()) uidSet.add(id.trim());
+      });
+    }
+    return new Set(uidSet);
+  }
+
   try {
     if (typeof localStorage !== "undefined") {
       const raw = localStorage.getItem(DELETED_SITES_CACHE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          parsed.forEach(id => {
-            if (typeof id === "string" && id.trim()) memoryDeletedSiteIds.add(id.trim());
+          parsed.forEach((id) => {
+            if (typeof id === "string" && id.trim()) legacyDeletedSiteIds.add(id.trim());
           });
         }
       }
     }
-  } catch (err) {
+  } catch {
     // Non-fatal
   }
-  return new Set(memoryDeletedSiteIds);
+  return new Set(legacyDeletedSiteIds);
 }
 
-function saveDeletedSiteIdsLocal(ids: Set<string>): void {
+function saveDeletedSiteIdsLocal(ids: Set<string>, userId?: string): void {
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) return;
+
   try {
-    ids.forEach(id => memoryDeletedSiteIds.add(id));
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(DELETED_SITES_CACHE_KEY, JSON.stringify(Array.from(memoryDeletedSiteIds)));
+    const targetSet = bucketUid
+      ? getOrCreateUidSet(memoryDeletedSiteIdsByUid, bucketUid)
+      : legacyDeletedSiteIds;
+    ids.forEach((id) => targetSet.add(id));
+
+    if (bucketUid) {
+      writeScopedStorageJSON(DELETED_SITES_CACHE_KEY, Array.from(targetSet), bucketUid);
+    } else if (typeof localStorage !== "undefined") {
+      localStorage.setItem(DELETED_SITES_CACHE_KEY, JSON.stringify(Array.from(targetSet)));
     }
-  } catch (err) {
+  } catch {
     // Non-fatal
   }
 }
 
 export async function fetchDeletedSiteIds(userId?: string): Promise<Set<string>> {
-  const local = getDeletedSiteIds();
-  if (!userId || !db || !auth.currentUser || userId.startsWith("preview_") || userId.startsWith("demo-")) {
+  const bucketUid = resolveBucketUid(userId);
+  const local = getDeletedSiteIds(bucketUid || undefined);
+  if (!bucketUid || !db || !auth?.currentUser || bucketUid.startsWith("preview_") || bucketUid.startsWith("demo-")) {
     return local;
   }
 
   try {
-    const snap = await getDocs(collection(db, "users", userId, "deletedSites"));
-    snap.forEach(d => {
+    const snap = await getDocs(collection(db, "users", bucketUid, "deletedSites"));
+    snap.forEach((d) => {
       const data = d.data() as { siteId?: string };
       const id = data?.siteId || d.id;
       if (id) local.add(id);
     });
-    saveDeletedSiteIdsLocal(local);
+    saveDeletedSiteIdsLocal(local, bucketUid);
   } catch (err) {
     console.warn("[BusinessPersistence] Failed to fetch deletedSites tombstones:", err);
   }
@@ -225,15 +419,26 @@ export async function deleteSiteRecord(
   siteId: string,
   userId?: string,
   previewToken?: string
-): Promise<{ success: boolean }> {
-  if (!siteId) return { success: false };
+): Promise<{ success: boolean; persistedToFirestore?: boolean; error?: string }> {
+  if (!siteId) return { success: false, error: "Missing siteId" };
+  const bucketUid = resolveBucketUid(userId);
 
-  const deletedSet = getDeletedSiteIds();
+  const deletedSet = getDeletedSiteIds(bucketUid || undefined);
   deletedSet.add(siteId);
-  saveDeletedSiteIdsLocal(deletedSet);
+  saveDeletedSiteIdsLocal(deletedSet, bucketUid || undefined);
 
   try {
-    if (typeof localStorage !== "undefined") {
+    if (bucketUid) {
+      removeScopedStorageKey(`site_${siteId}`, bucketUid);
+      const cachedSites = readScopedStorageJSON<any[]>("sitescout_user_sites", bucketUid);
+      if (Array.isArray(cachedSites)) {
+        writeScopedStorageJSON(
+          "sitescout_user_sites",
+          cachedSites.filter((s) => s && s.id !== siteId),
+          bucketUid
+        );
+      }
+    } else if (typeof localStorage !== "undefined") {
       localStorage.removeItem(`site_${siteId}`);
       const rawSites = localStorage.getItem("sitescout_user_sites");
       if (rawSites) {
@@ -246,74 +451,145 @@ export async function deleteSiteRecord(
         }
       }
     }
-  } catch (err) {
+  } catch {
     // Non-fatal
   }
 
-  if (db && auth.currentUser && userId && !userId.startsWith("preview_") && !userId.startsWith("demo-")) {
-    try {
-      await setDoc(doc(db, "users", userId, "deletedSites", siteId), {
-        siteId,
-        deletedAt: new Date().toISOString()
-      }, { merge: true });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${userId}/deletedSites/${siteId}`);
-    }
+  const adapter = getPersistenceRemoteAdapter();
+  let persistedToFirestore = false;
+  let remoteError: string | undefined;
 
+  if (bucketUid && adapter?.deleteSite) {
     try {
+      await adapter.deleteSite(bucketUid, siteId);
+      persistedToFirestore = true;
+    } catch (err: any) {
+      remoteError = err?.message || "Failed to delete site remotely";
+      enqueuePendingSync({
+        entityType: "site",
+        entityId: siteId,
+        ownerUid: bucketUid,
+        operation: "delete",
+        payload: { id: siteId, previewToken },
+        lastError: remoteError,
+        status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+      });
+    }
+    return { success: !remoteError, persistedToFirestore, error: remoteError };
+  }
+
+  if (db && auth?.currentUser && bucketUid && !bucketUid.startsWith("preview_") && !bucketUid.startsWith("demo-")) {
+    try {
+      await setDoc(
+        doc(db, "users", bucketUid, "deletedSites", siteId),
+        { siteId, deletedAt: new Date().toISOString() },
+        { merge: true }
+      );
       await deleteDoc(doc(db, "sites", siteId));
-    } catch (err) {
+      persistedToFirestore = true;
+    } catch (err: any) {
+      remoteError = err?.message || "Firestore deletion failed";
       handleFirestoreError(err, OperationType.DELETE, `sites/${siteId}`);
+      enqueuePendingSync({
+        entityType: "site",
+        entityId: siteId,
+        ownerUid: bucketUid,
+        operation: "delete",
+        payload: { id: siteId, previewToken },
+        lastError: remoteError,
+        status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+      });
     }
 
     try {
       await deleteDoc(doc(db, "publicPreviews", siteId));
-    } catch (err) {
-      // Non-fatal if doc didn't exist at sites ID
+    } catch {
+      // Non-fatal
     }
 
     if (previewToken && previewToken !== siteId) {
       try {
         await deleteDoc(doc(db, "publicPreviews", previewToken));
-      } catch (err) {
+      } catch {
         // Non-fatal
       }
     }
   }
 
-  return { success: true };
+  return { success: !remoteError, persistedToFirestore, error: remoteError };
 }
 
 /**
- * Retrieves the local storage business cache safely in browser environments.
+ * Retrieves the local storage business cache strictly scoped to the target/active user.
  * Permanently filters out synthetic/demo records, tombstoned deleted leads, and collapses duplicates.
  */
-export function getLocalBusinessCache(): Business[] {
-  const tombstones = getDeletedLeadTombstones();
+export function getLocalBusinessCache(userId?: string): Business[] {
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) {
+    return [];
+  }
+
+  const tombstones = getDeletedLeadTombstones(bucketUid || undefined);
+
+  if (bucketUid) {
+    const uidMem = getOrCreateUidMap(memoryBusinessByUid, bucketUid);
+    const cached = readScopedStorageJSON<Business[]>(BUSINESS_CACHE_KEY, bucketUid);
+    if (Array.isArray(cached)) {
+      const ownedAndActive = filterOutDeletedLeads(
+        cached.filter(
+          (b) =>
+            !isDemoRecord(b) &&
+            assertRecordOwnership(b, bucketUid)
+        ),
+        tombstones
+      );
+      const deduped = deduplicateAndIngestBusinesses([], ownedAndActive, { defaultUserId: bucketUid }).consolidated;
+      if (deduped.length !== cached.length) {
+        writeScopedStorageJSON(BUSINESS_CACHE_KEY, deduped, bucketUid);
+      }
+      for (const [id, record] of uidMem.entries()) {
+        if (isDemoRecord(record) || matchesLeadTombstone(record, tombstones) || !assertRecordOwnership(record, bucketUid)) {
+          uidMem.delete(id);
+        }
+      }
+      deduped.forEach((b) => {
+        if (b.id && !uidMem.has(b.id)) {
+          uidMem.set(b.id, b);
+        }
+      });
+      return deduped;
+    }
+
+    const memActive = filterOutDeletedLeads(
+      Array.from(uidMem.values()).filter((b) => !isDemoRecord(b) && assertRecordOwnership(b, bucketUid)),
+      tombstones
+    );
+    return deduplicateAndIngestBusinesses([], memActive, { defaultUserId: bucketUid }).consolidated;
+  }
+
+  // Unauthenticated legacy Node test path (only when session lifecycle has not started)
   try {
     if (typeof localStorage !== "undefined") {
       const raw = localStorage.getItem(BUSINESS_CACHE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          // Permanently purge demo records & tombstoned deleted leads
           const activeOnly = filterOutDeletedLeads(
-            parsed.filter(b => !isDemoRecord(b)),
+            parsed.filter((b) => !isDemoRecord(b)),
             tombstones
           );
           const deduped = deduplicateAndIngestBusinesses([], activeOnly).consolidated;
           if (deduped.length !== parsed.length) {
             localStorage.setItem(BUSINESS_CACHE_KEY, JSON.stringify(deduped));
           }
-          // Sync memory store
-          for (const [id, record] of memoryBusinessStore.entries()) {
+          for (const [id, record] of legacyBusinessStore.entries()) {
             if (isDemoRecord(record) || matchesLeadTombstone(record, tombstones)) {
-              memoryBusinessStore.delete(id);
+              legacyBusinessStore.delete(id);
             }
           }
-          deduped.forEach(b => {
-            if (b.id && !memoryBusinessStore.has(b.id)) {
-              memoryBusinessStore.set(b.id, b);
+          deduped.forEach((b) => {
+            if (b.id && !legacyBusinessStore.has(b.id)) {
+              legacyBusinessStore.set(b.id, b);
             }
           });
           return deduped;
@@ -323,30 +599,57 @@ export function getLocalBusinessCache(): Business[] {
   } catch (err) {
     console.warn("[BusinessPersistence] Failed to read local storage cache:", err);
   }
+  const preSessionRecords: Business[] = [...legacyBusinessStore.values()];
+  if (preSessionRecords.length === 0) {
+    for (const uidMap of memoryBusinessByUid.values()) {
+      for (const rec of uidMap.values()) {
+        preSessionRecords.push(rec);
+      }
+    }
+  }
   const memActive = filterOutDeletedLeads(
-    Array.from(memoryBusinessStore.values()).filter(b => !isDemoRecord(b)),
+    preSessionRecords.filter((b) => !isDemoRecord(b)),
     tombstones
   );
   return deduplicateAndIngestBusinesses([], memActive).consolidated;
 }
 
 /**
- * Updates the local storage business cache safely, strictly ensuring no demo, deleted, or duplicate leads remain.
+ * Updates the local storage business cache strictly scoped to the target/active user.
  */
-export function setLocalBusinessCache(businesses: Business[]): void {
-  const tombstones = getDeletedLeadTombstones();
+export function setLocalBusinessCache(businesses: Business[], userId?: string): void {
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) {
+    return;
+  }
+
+  const tombstones = getDeletedLeadTombstones(bucketUid || undefined);
   try {
     const activeOnly = filterOutDeletedLeads(
-      businesses.filter(b => !isDemoRecord(b)),
+      businesses.filter((b) => !isDemoRecord(b) && (!bucketUid || assertRecordOwnership(b, bucketUid))),
       tombstones
     );
-    const deduped = deduplicateAndIngestBusinesses([], activeOnly).consolidated;
-    memoryBusinessStore.clear();
-    deduped.forEach(b => {
-      if (b.id) memoryBusinessStore.set(b.id, b);
-    });
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(BUSINESS_CACHE_KEY, JSON.stringify(deduped));
+    const deduped = deduplicateAndIngestBusinesses(
+      [],
+      activeOnly,
+      bucketUid ? { defaultUserId: bucketUid } : undefined
+    ).consolidated;
+
+    if (bucketUid) {
+      const uidMem = getOrCreateUidMap(memoryBusinessByUid, bucketUid);
+      uidMem.clear();
+      deduped.forEach((b) => {
+        if (b.id) uidMem.set(b.id, b);
+      });
+      writeScopedStorageJSON(BUSINESS_CACHE_KEY, deduped, bucketUid);
+    } else {
+      legacyBusinessStore.clear();
+      deduped.forEach((b) => {
+        if (b.id) legacyBusinessStore.set(b.id, b);
+      });
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(BUSINESS_CACHE_KEY, JSON.stringify(deduped));
+      }
     }
   } catch (err) {
     console.warn("[BusinessPersistence] Failed to write local storage cache:", err);
@@ -359,6 +662,7 @@ export interface SaveBusinessOptions {
   expectedVersion?: number;
   enforceConcurrencyLock?: boolean;
   throwOnFirestoreError?: boolean;
+  requireRemoteConfirmation?: boolean;
   rejectInvalidData?: boolean;
   allowRestoreDeleted?: boolean;
 }
@@ -368,13 +672,17 @@ export interface SaveBusinessResult {
   business: Business;
   isNew: boolean;
   persistedToFirestore: boolean;
+  persistedLocally?: boolean;
+  queuedForSync?: boolean;
+  saveState?: SaveState;
+  lastSavedAt?: string;
   concurrencyConflict?: boolean;
   error?: string;
 }
 
 /**
-  * Validates business record integrity before saving.
-  */
+ * Validates business record integrity before saving.
+ */
 export function validateBusinessRecord(
   input: Partial<Business>,
   isNew: boolean = false,
@@ -386,7 +694,6 @@ export function validateBusinessRecord(
     return { valid: false, errors: ["Invalid business record: Payload must be a valid non-null object"] };
   }
 
-  // 1. Name requirement
   const rawName = input.name || (input as any).businessName;
   if (isNew && (!rawName || typeof rawName !== "string" || rawName.trim().length === 0)) {
     errors.push("Invalid business record: Business name is required for creation");
@@ -394,7 +701,6 @@ export function validateBusinessRecord(
     errors.push("Invalid business record: Business name cannot be empty");
   }
 
-  // 2. Numeric Range & Bounds Validation
   if (input.rating !== undefined && input.rating !== null) {
     if (typeof input.rating !== "number" || isNaN(input.rating) || input.rating < 0 || input.rating > 5) {
       errors.push("Invalid business record: Rating must be a number between 0 and 5");
@@ -431,7 +737,6 @@ export function validateBusinessRecord(
     }
   }
 
-  // 3. Enum Values Validation
   const validVerificationStates = ["DEMO", "UNVERIFIED", "CANDIDATE", "VERIFIED", "CONTACT_READY"];
   if (input.verificationState && !validVerificationStates.includes(input.verificationState)) {
     errors.push(`Invalid business record: Verification state '${input.verificationState}' is unrecognized`);
@@ -457,7 +762,6 @@ export function validateBusinessRecord(
     errors.push(`Invalid business record: Deal outcome '${input.dealOutcome}' is unrecognized`);
   }
 
-  // 4. Immutability & Identity Validation
   if (existingRecord && input.id && existingRecord.id && input.id !== existingRecord.id) {
     errors.push(`Invalid business record: Cannot mutate existing canonical record ID '${existingRecord.id}' to '${input.id}'`);
   }
@@ -470,12 +774,6 @@ export function validateBusinessRecord(
 
 /**
  * 1. Authoritative Create / Update Operation
- * - Blocks saving leads that were previously deleted (tombstone check).
- * - Guarantees deterministic identity & canonical duplicate collapse.
- * - Merges with existing record if already present to preserve evidence, ownership, and activity history.
- * - Enforces concurrency protection: Prevents stale updates from silently overwriting newer data.
- * - Persists to Firestore `/businesses/{business.id}`.
- * - Synchronizes memory and local storage caches.
  */
 export async function saveBusinessRecord(
   businessInput: Partial<Business> & { id?: string },
@@ -491,33 +789,90 @@ export async function saveBusinessRecord(
     throw new Error("Invalid business record: Business name is required for creation");
   }
 
+  const effectiveUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !effectiveUid && options?.requireRemoteConfirmation) {
+    return {
+      success: false,
+      business: businessInput as Business,
+      isNew: false,
+      persistedToFirestore: false,
+      persistedLocally: false,
+      queuedForSync: false,
+      saveState: "SAVE_FAILED",
+      error: "Authentication required to persist business records."
+    };
+  }
+
+  // Enforce record ownership on explicit cross-user write attempt
+  if (effectiveUid && !assertRecordOwnership(businessInput, effectiveUid)) {
+    return {
+      success: false,
+      business: businessInput as Business,
+      isNew: false,
+      persistedToFirestore: false,
+      persistedLocally: false,
+      queuedForSync: false,
+      saveState: "SAVE_FAILED",
+      error: `Unauthorized: Cannot save business owned by another user (${businessInput.ownerId || businessInput.userId}).`
+    };
+  }
+
   // 1. Resolve deterministic identity
   const identity = resolveDeterministicBusinessId(businessInput);
   let targetId = identity.businessId;
 
+  // 1A. Hard Quarantine: Reject simulated/demo records from real business persistence
+  if (isSimulatedBusinessRecord(businessInput)) {
+    const quarantinedRecord: Business = {
+      ...(businessInput as Business),
+      id: targetId,
+      isDemo: true,
+      dataType: "demo",
+      verificationState: "DEMO",
+      recordClassification: "SIMULATED",
+      pipelineEligibility: "DEMO_ONLY",
+      qualificationStatus: "DISQUALIFIED",
+      demoLabel: "SIMULATED — NOT A REAL BUSINESS"
+    };
+    return {
+      success: false,
+      business: quarantinedRecord,
+      isNew: false,
+      persistedToFirestore: false,
+      persistedLocally: false,
+      queuedForSync: false,
+      saveState: "SAVE_FAILED",
+      error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot be saved to the genuine business pipeline."
+    };
+  }
+
   // 1B. Reject previously deleted leads unless explicitly restored
   if (!options?.allowRestoreDeleted) {
-    const tombstones = getDeletedLeadTombstones();
+    const tombstones = getDeletedLeadTombstones(effectiveUid || undefined);
     if (matchesLeadTombstone(businessInput, tombstones)) {
       return {
         success: false,
         business: businessInput as Business,
         isNew: false,
         persistedToFirestore: false,
+        persistedLocally: false,
+        queuedForSync: false,
+        saveState: "SAVE_FAILED",
         error: "Lead was previously deleted"
       };
     }
   }
 
-  // 2. Lookup existing record across caches (by ID OR canonical entity match) and Firestore
-  let existingRecord: Business | null = memoryBusinessStore.get(targetId) || null;
+  // 2. Lookup existing record strictly in current account's caches and Firestore
+  const memMap = effectiveUid ? getOrCreateUidMap(memoryBusinessByUid, effectiveUid) : legacyBusinessStore;
+  let existingRecord: Business | null = memMap.get(targetId) || null;
   if (!existingRecord && businessInput.id) {
-    existingRecord = memoryBusinessStore.get(businessInput.id) || null;
+    existingRecord = memMap.get(businessInput.id) || null;
   }
 
-  const cachedList = getLocalBusinessCache();
+  const cachedList = getLocalBusinessCache(effectiveUid || undefined);
   if (!existingRecord) {
-    existingRecord = cachedList.find(b => b.id === targetId || b.id === businessInput.id) || null;
+    existingRecord = cachedList.find((b) => b.id === targetId || b.id === businessInput.id) || null;
   }
   if (!existingRecord) {
     const canonicalMatch = matchBusinessRecord(businessInput, cachedList);
@@ -527,16 +882,28 @@ export async function saveBusinessRecord(
     }
   }
 
-  // If not found in cache and Firestore is online, check remote
   const isDemo = businessInput.isDemo === true || (typeof targetId === "string" && targetId.startsWith("demo-"));
-  if (!existingRecord && db && !isDemo && auth.currentUser && !userId?.startsWith("preview_")) {
+  if (!existingRecord && db && !isDemo && auth?.currentUser && effectiveUid && !effectiveUid.startsWith("preview_")) {
     try {
       const snap = await getDoc(doc(db, "businesses", targetId));
       if (snap.exists()) {
-        existingRecord = snap.data() as Business;
-        memoryBusinessStore.set(targetId, existingRecord);
+        const remoteBiz = snap.data() as Business;
+        if (!assertRecordOwnership(remoteBiz, effectiveUid)) {
+          return {
+            success: false,
+            business: businessInput as Business,
+            isNew: false,
+            persistedToFirestore: false,
+            persistedLocally: false,
+            queuedForSync: false,
+            saveState: "SAVE_FAILED",
+            error: "Unauthorized: Remote business record belongs to a different account."
+          };
+        }
+        existingRecord = remoteBiz;
+        memMap.set(targetId, existingRecord);
       }
-    } catch (e) {
+    } catch {
       // Non-fatal if offline
     }
   }
@@ -544,9 +911,10 @@ export async function saveBusinessRecord(
   const isNew = !existingRecord;
 
   // 3. Enforce Record Validation
-  const validationInput = existingRecord && existingRecord.id !== businessInput.id
-    ? { ...businessInput, id: existingRecord.id }
-    : businessInput;
+  const validationInput =
+    existingRecord && existingRecord.id !== businessInput.id
+      ? { ...businessInput, id: existingRecord.id }
+      : businessInput;
   const validation = validateBusinessRecord(validationInput, isNew, existingRecord);
   if (!validation.valid) {
     const errorMsg = validation.errors.join("; ");
@@ -555,7 +923,7 @@ export async function saveBusinessRecord(
     }
   }
 
-  // 4. Concurrency Check: If enforceConcurrencyLock is set, check expected timestamp or version
+  // 4. Concurrency Check
   if (existingRecord && options?.enforceConcurrencyLock) {
     let conflict = false;
 
@@ -576,6 +944,9 @@ export async function saveBusinessRecord(
         business: existingRecord,
         isNew: false,
         persistedToFirestore: false,
+        persistedLocally: false,
+        queuedForSync: false,
+        saveState: "SAVE_FAILED",
         concurrencyConflict: true,
         error: `Concurrency conflict: Record was updated at ${existingRecord.updatedAt} (v${existingRecord.version || 1}) after client read state`
       };
@@ -615,40 +986,68 @@ export async function saveBusinessRecord(
     dataType: businessInput.dataType ?? "real",
     evidence: businessInput.evidence,
     directorySource: businessInput.directorySource,
-    userId: userId || businessInput.userId,
-    ownerId: userId || businessInput.ownerId,
+    userId: effectiveUid || businessInput.userId,
+    ownerId: effectiveUid || businessInput.ownerId,
     createdAt: businessInput.createdAt || now,
     updatedAt: now,
     version: 1
   };
 
-  // Merge incoming data over base object safely (preserves evidence, ownership, lifecycle milestones)
   const mergedBusiness: Business = mergeBusinessRecords(baseObject, {
     ...businessInput,
     id: targetId,
     updatedAt: now
   });
 
-  if (userId) {
-    if (!mergedBusiness.userId) mergedBusiness.userId = userId;
-    if (!mergedBusiness.ownerId) mergedBusiness.ownerId = userId;
+  if (existingRecord) {
+    mergedBusiness.version = Math.max((existingRecord.version || 1) + 1, businessInput.version || 1);
+  } else {
+    mergedBusiness.version = Math.max(1, businessInput.version || 1);
   }
 
-  // 6. Persist to Firestore first if active
+  if (effectiveUid) {
+    mergedBusiness.userId = mergedBusiness.userId || effectiveUid;
+    mergedBusiness.ownerId = mergedBusiness.ownerId || effectiveUid;
+  }
+
+  const classified = classifyBusinessRecord(mergedBusiness);
+  mergedBusiness.recordClassification = mergedBusiness.recordClassification || classified.classification;
+  mergedBusiness.pipelineEligibility = mergedBusiness.pipelineEligibility || classified.eligibility;
+  if (classified.classification === "REQUIRES_REVIEW" && !mergedBusiness.reviewState) {
+    mergedBusiness.reviewState = "PENDING";
+  }
+
+  // 6. Attempt authoritative remote persistence BEFORE marking SAVED
+  const adapter = getPersistenceRemoteAdapter();
   let persistedToFirestore = false;
   let firestoreError: string | undefined;
+  let remoteAttempted = false;
+  let offlineDetected = typeof navigator !== "undefined" && navigator.onLine === false;
 
-  if (db && !isDemo && auth.currentUser && !userId?.startsWith("preview_")) {
+  if (effectiveUid && adapter?.saveBusiness && !isDemo) {
+    remoteAttempted = true;
+    try {
+      await adapter.saveBusiness(effectiveUid, mergedBusiness);
+      persistedToFirestore = true;
+    } catch (err: any) {
+      firestoreError = err?.message || String(err);
+      offlineDetected = isOfflineError(err);
+      if (options?.throwOnFirestoreError) {
+        throw new Error(`Firestore persistence failed: ${firestoreError}`);
+      }
+    }
+  } else if (db && !isDemo && auth?.currentUser && effectiveUid && !effectiveUid.startsWith("preview_")) {
+    remoteAttempted = true;
     try {
       const docPayload: Record<string, any> = { ...mergedBusiness };
-      Object.keys(docPayload).forEach(key => {
+      Object.keys(docPayload).forEach((key) => {
         if (docPayload[key] === undefined) delete docPayload[key];
       });
-
       await setDoc(doc(db, "businesses", targetId), docPayload, { merge: true });
       persistedToFirestore = true;
     } catch (err: any) {
-      firestoreError = err.message || String(err);
+      firestoreError = err?.message || String(err);
+      offlineDetected = isOfflineError(err);
       console.warn(`[BusinessPersistence] Firestore write error for ${targetId}:`, firestoreError);
       if (options?.throwOnFirestoreError) {
         throw new Error(`Firestore persistence failed: ${firestoreError}`);
@@ -656,18 +1055,73 @@ export async function saveBusinessRecord(
     }
   }
 
-  // 7. Update In-Memory & Local Storage Cache after validation & persistence checks
-  memoryBusinessStore.set(targetId, mergedBusiness);
-  const currentCache = getLocalBusinessCache().filter(b => b.id !== targetId && b.id !== businessInput.id);
+  let saveState: SaveState = "SAVED";
+  let queuedForSync = false;
+
+  if (persistedToFirestore) {
+    saveState = "SAVED";
+    mergedBusiness.saveState = "SAVED";
+    mergedBusiness.lastSavedAt = now;
+    mergedBusiness.syncError = undefined;
+    if (effectiveUid) {
+      removePendingSyncItem(effectiveUid, "business", targetId);
+    }
+  } else if (remoteAttempted) {
+    saveState = offlineDetected ? "SYNC_PENDING" : "SAVE_FAILED";
+    mergedBusiness.saveState = saveState;
+    mergedBusiness.syncError = firestoreError;
+    if (effectiveUid) {
+      enqueuePendingSync({
+        entityType: "business",
+        entityId: targetId,
+        ownerUid: effectiveUid,
+        operation: "upsert",
+        payload: mergedBusiness,
+        lastError: firestoreError,
+        status: offlineDetected ? "SYNC_PENDING" : "SYNC_FAILED"
+      });
+      queuedForSync = true;
+    }
+  } else {
+    // Offline or unauthenticated node execution
+    saveState = effectiveUid ? "SYNC_PENDING" : "SYNC_PENDING";
+    mergedBusiness.saveState = saveState;
+    if (effectiveUid) {
+      enqueuePendingSync({
+        entityType: "business",
+        entityId: targetId,
+        ownerUid: effectiveUid,
+        operation: "upsert",
+        payload: mergedBusiness,
+        lastError: offlineDetected ? "Device offline" : "Pending cloud sync",
+        status: "SYNC_PENDING"
+      });
+      queuedForSync = true;
+    }
+  }
+
+  // 7. Always preserve locally in the active user's isolated store so edits are never silently lost
+  memMap.set(targetId, mergedBusiness);
+  const currentCache = getLocalBusinessCache(effectiveUid || undefined).filter(
+    (b) => b.id !== targetId && b.id !== businessInput.id
+  );
   currentCache.unshift(mergedBusiness);
-  setLocalBusinessCache(currentCache);
+  setLocalBusinessCache(currentCache, effectiveUid || undefined);
+
+  const failedRemoteConfirmation =
+    (remoteAttempted && !persistedToFirestore) ||
+    Boolean(options?.requireRemoteConfirmation && !persistedToFirestore);
 
   return {
-    success: true,
+    success: !failedRemoteConfirmation,
     business: mergedBusiness,
     isNew,
     persistedToFirestore,
-    error: firestoreError
+    persistedLocally: true,
+    queuedForSync,
+    saveState,
+    lastSavedAt: persistedToFirestore ? now : existingRecord?.lastSavedAt,
+    error: firestoreError || (failedRemoteConfirmation ? "Remote confirmation failed" : undefined)
   };
 }
 
@@ -679,36 +1133,39 @@ export async function getBusinessRecord(
   userId?: string
 ): Promise<Business | null> {
   if (!businessId) return null;
-  const tombstones = getDeletedLeadTombstones();
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) {
+    return null;
+  }
 
-  // 1. Check memory store
-  if (memoryBusinessStore.has(businessId)) {
-    const mem = memoryBusinessStore.get(businessId)!;
+  const tombstones = getDeletedLeadTombstones(bucketUid || undefined);
+  const memMap = bucketUid ? getOrCreateUidMap(memoryBusinessByUid, bucketUid) : legacyBusinessStore;
+
+  if (memMap.has(businessId)) {
+    const mem = memMap.get(businessId)!;
     if (matchesLeadTombstone(mem, tombstones)) return null;
+    if (bucketUid && !assertRecordOwnership(mem, bucketUid)) return null;
     return mem;
   }
 
-  // 2. Check local storage cache
-  const cachedList = getLocalBusinessCache();
-  const cached = cachedList.find(b => b.id === businessId);
+  const cachedList = getLocalBusinessCache(bucketUid || undefined);
+  const cached = cachedList.find((b) => b.id === businessId);
   if (cached) {
-    memoryBusinessStore.set(businessId, cached);
+    memMap.set(businessId, cached);
     return cached;
   }
 
-  // 3. Query Firestore if active
-  if (db && !businessId.startsWith("demo-") && auth.currentUser && !userId?.startsWith("preview_")) {
+  if (db && !businessId.startsWith("demo-") && auth?.currentUser && bucketUid && !bucketUid.startsWith("preview_")) {
     try {
       const snap = await getDoc(doc(db, "businesses", businessId));
       if (snap.exists()) {
         const data = snap.data() as Business;
-        if (matchesLeadTombstone(data, tombstones)) {
-          return null;
-        }
-        memoryBusinessStore.set(businessId, data);
-        const updatedCache = cachedList.filter(b => b.id !== businessId);
+        if (!assertRecordOwnership(data, bucketUid)) return null;
+        if (matchesLeadTombstone(data, tombstones)) return null;
+        memMap.set(businessId, data);
+        const updatedCache = cachedList.filter((b) => b.id !== businessId);
         updatedCache.unshift(data);
-        setLocalBusinessCache(updatedCache);
+        setLocalBusinessCache(updatedCache, bucketUid);
         return data;
       }
     } catch (err) {
@@ -721,71 +1178,88 @@ export async function getBusinessRecord(
 
 /**
  * 3. Authoritative User Businesses Fetch
- * Reconciles remote Firestore leads with local cache using canonical entity matching,
- * while strictly suppressing tombstoned deleted leads across sessions and devices.
  */
 export async function fetchUserBusinesses(userId?: string): Promise<Business[]> {
-  const tombstones = await fetchDeletedLeadTombstones(userId);
-  const cachedList = filterOutDeletedLeads(getLocalBusinessCache(), tombstones);
+  const bucketUid = resolveBucketUid(userId);
+  if (hasSessionLifecycleStarted() && !bucketUid) {
+    return [];
+  }
 
-  if (!userId || !db || !auth.currentUser || userId.startsWith("preview_") || userId.startsWith("demo-")) {
+  const tombstones = await fetchDeletedLeadTombstones(bucketUid || undefined);
+  const cachedList = filterOutDeletedLeads(getLocalBusinessCache(bucketUid || undefined), tombstones)
+    .filter((b) => !isSimulatedBusinessRecord(b))
+    .map(normalizeLoadedRecordClassification);
+
+  const adapter = getPersistenceRemoteAdapter();
+  let remoteRaw: Business[] = [];
+  const staleRemoteIds: string[] = [];
+
+  if (bucketUid && adapter?.loadBusinesses) {
+    try {
+      const loaded = await adapter.loadBusinesses(bucketUid);
+      remoteRaw = loaded.filter((b) => !isDemoRecord(b) && assertRecordOwnership(b, bucketUid) && !matchesLeadTombstone(b, tombstones));
+    } catch (err) {
+      console.warn("[BusinessPersistence] Adapter loadBusinesses failed, using cache:", err);
+      return cachedList;
+    }
+  } else if (bucketUid && db && auth?.currentUser && !bucketUid.startsWith("preview_") && !bucketUid.startsWith("demo-")) {
+    try {
+      const q = query(collection(db, "businesses"), where("userId", "==", bucketUid));
+      const snap = await getDocs(q);
+      snap.forEach((d) => {
+        const biz = d.data() as Business;
+        if (isDemoRecord(biz)) return;
+        if (!assertRecordOwnership(biz, bucketUid)) return;
+        if (matchesLeadTombstone(biz, tombstones)) {
+          staleRemoteIds.push(biz.id || d.id);
+          return;
+        }
+        remoteRaw.push(biz);
+      });
+
+      if (staleRemoteIds.length > 0) {
+        staleRemoteIds.forEach((staleId) => {
+          deleteDoc(doc(db, "businesses", staleId)).catch(() => {});
+        });
+      }
+    } catch (err) {
+      console.warn("[BusinessPersistence] Failed to fetch remote businesses, using cache:", err);
+      return cachedList;
+    }
+  } else {
     return cachedList;
   }
 
-  try {
-    const q = query(collection(db, "businesses"), where("userId", "==", userId));
-    const snap = await getDocs(q);
-    const remoteRaw: Business[] = [];
-    const staleRemoteIds: string[] = [];
+  if (remoteRaw.length > 0 || cachedList.length > 0) {
+    const remoteConsolidated = deduplicateAndIngestBusinesses([], remoteRaw, bucketUid ? { defaultUserId: bucketUid } : undefined).consolidated;
+    const mergedList = [...remoteConsolidated];
 
-    snap.forEach(d => {
-      const biz = d.data() as Business;
-      if (isDemoRecord(biz)) return;
-      if (matchesLeadTombstone(biz, tombstones)) {
-        staleRemoteIds.push(biz.id || d.id);
-        return;
-      }
-      remoteRaw.push(biz);
-    });
-
-    // Background clean up any tombstoned documents still present remotely
-    if (staleRemoteIds.length > 0) {
-      staleRemoteIds.forEach(staleId => {
-        deleteDoc(doc(db, "businesses", staleId)).catch(() => {});
-      });
-    }
-
-    if (remoteRaw.length > 0 || cachedList.length > 0) {
-      // Collapse duplicates within remote first, then reconcile local cache preserving newer timestamps per entity
-      const remoteConsolidated = deduplicateAndIngestBusinesses([], remoteRaw, { defaultUserId: userId }).consolidated;
-      const mergedList = [...remoteConsolidated];
-
-      for (const localBiz of cachedList) {
-        const match = matchBusinessRecord(localBiz, mergedList);
-        if (match.matched && match.matchedBusiness) {
-          const idx = mergedList.findIndex(b => b.id === match.matchedBusiness!.id);
-          if (idx !== -1) {
-            const remoteBiz = mergedList[idx];
-            const localTime = localBiz.updatedAt ? new Date(localBiz.updatedAt).getTime() : 0;
-            const remoteTime = remoteBiz.updatedAt ? new Date(remoteBiz.updatedAt).getTime() : 0;
-            mergedList[idx] = remoteTime > localTime
+    for (const localBiz of cachedList) {
+      const match = matchBusinessRecord(localBiz, mergedList);
+      if (match.matched && match.matchedBusiness) {
+        const idx = mergedList.findIndex((b) => b.id === match.matchedBusiness!.id);
+        if (idx !== -1) {
+          const remoteBiz = mergedList[idx];
+          const localTime = localBiz.updatedAt ? new Date(localBiz.updatedAt).getTime() : 0;
+          const remoteTime = remoteBiz.updatedAt ? new Date(remoteBiz.updatedAt).getTime() : 0;
+          mergedList[idx] =
+            remoteTime > localTime
               ? mergeBusinessRecords(localBiz, remoteBiz)
               : mergeBusinessRecords(remoteBiz, localBiz);
-          }
-        } else {
-          mergedList.push(localBiz);
         }
+      } else {
+        mergedList.push(localBiz);
       }
-
-      const finalConsolidated = filterOutDeletedLeads(
-        deduplicateAndIngestBusinesses([], mergedList, { defaultUserId: userId }).consolidated,
-        tombstones
-      );
-      setLocalBusinessCache(finalConsolidated);
-      return finalConsolidated;
     }
-  } catch (err) {
-    console.warn("[BusinessPersistence] Failed to fetch remote businesses, using cache:", err);
+
+    const finalConsolidated = filterOutDeletedLeads(
+      deduplicateAndIngestBusinesses([], mergedList, bucketUid ? { defaultUserId: bucketUid } : undefined).consolidated,
+      tombstones
+    )
+      .filter((b) => !isSimulatedBusinessRecord(b))
+      .map(normalizeLoadedRecordClassification);
+    setLocalBusinessCache(finalConsolidated, bucketUid || undefined);
+    return finalConsolidated;
   }
 
   return cachedList;
@@ -793,9 +1267,6 @@ export async function fetchUserBusinesses(userId?: string): Promise<Business[]> 
 
 /**
  * 4. Authoritative Business Deletion
- * Permanently tombstones the lead (locally and in Firestore /users/{uid}/deletedLeads),
- * purges matching records & duplicate variants from caches and offline search cache,
- * and deletes the Firestore /businesses record.
  */
 export async function deleteBusinessRecord(
   businessId: string,
@@ -805,15 +1276,20 @@ export async function deleteBusinessRecord(
     businessRecord?: Partial<Business>;
     skipTombstone?: boolean;
   }
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{ success: boolean; persistedToFirestore?: boolean; error?: string }> {
   if (!businessId) return { success: false, error: "Missing businessId" };
+  const bucketUid = resolveBucketUid(userId);
+  const memMap = bucketUid ? getOrCreateUidMap(memoryBusinessByUid, bucketUid) : legacyBusinessStore;
 
-  // Capture full snapshot before deletion so tombstone covers phone/domain/email/address variants
   const existingSnapshot: Partial<Business> =
-    memoryBusinessStore.get(businessId) ||
-    getLocalBusinessCache().find(b => b.id === businessId) ||
+    memMap.get(businessId) ||
+    getLocalBusinessCache(bucketUid || undefined).find((b) => b.id === businessId) ||
     options?.businessRecord ||
     { id: businessId };
+
+  if (bucketUid && !assertRecordOwnership(existingSnapshot, bucketUid)) {
+    return { success: false, error: "Unauthorized: Cannot delete another account's business record." };
+  }
 
   const snapshotWithId: Partial<Business> & { id?: string } = {
     ...existingSnapshot,
@@ -824,21 +1300,19 @@ export async function deleteBusinessRecord(
   if (!options?.skipTombstone) {
     const primaryTombstone = buildLeadTombstone(snapshotWithId);
     tombstonesToPurge.push(primaryTombstone);
-    await addDeletedLeadTombstone(primaryTombstone, userId);
+    await addDeletedLeadTombstone(primaryTombstone, bucketUid || undefined);
 
-    // If snapshot came from cache AND caller passed a slightly richer record, also tombstone caller snapshot
     if (options?.businessRecord && options.businessRecord !== existingSnapshot) {
       const extraTombstone = buildLeadTombstone({ ...options.businessRecord, id: businessId });
       if (extraTombstone.tombstoneId !== primaryTombstone.tombstoneId) {
         tombstonesToPurge.push(extraTombstone);
-        await addDeletedLeadTombstone(extraTombstone, userId);
+        await addDeletedLeadTombstone(extraTombstone, bucketUid || undefined);
       }
     }
   }
 
-  // Purge exact ID + any matching canonical duplicates from memory & local storage cache
   const matchedIdsToDelete = new Set<string>([businessId]);
-  const allCached = getLocalBusinessCache();
+  const allCached = getLocalBusinessCache(bucketUid || undefined);
   for (const cached of allCached) {
     if (
       cached.id === businessId ||
@@ -849,40 +1323,71 @@ export async function deleteBusinessRecord(
   }
 
   for (const idToPurge of matchedIdsToDelete) {
-    memoryBusinessStore.delete(idToPurge);
+    memMap.delete(idToPurge);
   }
 
-  const remainingCache = allCached.filter(b => !matchedIdsToDelete.has(b.id));
-  setLocalBusinessCache(remainingCache);
+  const remainingCache = allCached.filter((b) => !matchedIdsToDelete.has(b.id));
+  setLocalBusinessCache(remainingCache, bucketUid || undefined);
 
   if (tombstonesToPurge.length > 0) {
-    purgeDeletedLeadsFromOfflineSearchCache(tombstonesToPurge);
+    purgeDeletedLeadsFromOfflineSearchCache(tombstonesToPurge, bucketUid || undefined);
   }
 
-  // Remove from Firestore
+  const adapter = getPersistenceRemoteAdapter();
   let firestoreError: string | undefined;
-  if (db && !businessId.startsWith("demo-") && auth.currentUser && !userId?.startsWith("preview_")) {
+  let persistedToFirestore = false;
+
+  if (bucketUid && adapter?.deleteBusiness && !businessId.startsWith("demo-")) {
+    for (const idToDelete of matchedIdsToDelete) {
+      try {
+        await adapter.deleteBusiness(bucketUid, idToDelete);
+        persistedToFirestore = true;
+      } catch (err: any) {
+        firestoreError = err?.message || "Firestore deletion failed";
+        enqueuePendingSync({
+          entityType: "business",
+          entityId: idToDelete,
+          ownerUid: bucketUid,
+          operation: "delete",
+          payload: { id: idToDelete },
+          lastError: firestoreError,
+          status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+        });
+        if (options?.throwOnFirestoreError) {
+          return { success: false, persistedToFirestore: false, error: firestoreError };
+        }
+      }
+    }
+  } else if (db && !businessId.startsWith("demo-") && auth?.currentUser && bucketUid && !bucketUid.startsWith("preview_")) {
     for (const idToDelete of matchedIdsToDelete) {
       if (idToDelete.startsWith("demo-")) continue;
       try {
         await deleteDoc(doc(db, "businesses", idToDelete));
+        persistedToFirestore = true;
       } catch (err: any) {
-        firestoreError = err.message || "Firestore deletion failed";
+        firestoreError = err?.message || "Firestore deletion failed";
         handleFirestoreError(err, OperationType.DELETE, `businesses/${idToDelete}`);
+        enqueuePendingSync({
+          entityType: "business",
+          entityId: idToDelete,
+          ownerUid: bucketUid,
+          operation: "delete",
+          payload: { id: idToDelete },
+          lastError: firestoreError,
+          status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+        });
         if (options?.throwOnFirestoreError) {
-          return { success: false, error: firestoreError };
+          return { success: false, persistedToFirestore: false, error: firestoreError };
         }
       }
     }
   }
 
-  return { success: true, error: firestoreError };
+  return { success: !firestoreError, persistedToFirestore, error: firestoreError };
 }
 
 /**
  * 5. Ingest & Persist Batch
- * Authoritative single entry point for search results, CSV imports, and CRM sync records.
- * Strictly excludes demo records and permanently deleted (tombstoned) leads, and eliminates all duplicates.
  */
 export async function ingestAndPersistBusinesses(
   incomingCandidates: Partial<Business>[],
@@ -895,27 +1400,30 @@ export async function ingestAndPersistBusinesses(
   persistedCount: number;
   failedCount: number;
 }> {
-  const tombstones = getDeletedLeadTombstones();
+  const bucketUid = resolveBucketUid(userId);
+  const tombstones = getDeletedLeadTombstones(bucketUid || undefined);
   const realActiveCandidates = filterOutDeletedLeads(
-    incomingCandidates.filter(c => !isDemoRecord(c)),
+    incomingCandidates.filter((c) => !isDemoRecord(c)),
     tombstones
   );
-  const currentList = filterOutDeletedLeads(getLocalBusinessCache(), tombstones);
-  const ingestion = deduplicateAndIngestBusinesses(currentList, realActiveCandidates, { defaultUserId: userId });
+  const currentList = filterOutDeletedLeads(getLocalBusinessCache(bucketUid || undefined), tombstones);
+  const ingestion = deduplicateAndIngestBusinesses(
+    currentList,
+    realActiveCandidates,
+    bucketUid ? { defaultUserId: bucketUid } : undefined
+  );
 
-  // Update memory and local cache immediately
-  setLocalBusinessCache(ingestion.consolidated);
+  setLocalBusinessCache(ingestion.consolidated, bucketUid || undefined);
 
   let persistedCount = 0;
   let failedCount = 0;
 
-  // Persist new and updated businesses through the canonical persistence layer
   for (const biz of [...ingestion.added, ...ingestion.updated]) {
     try {
-      const res = await saveBusinessRecord(biz, userId);
-      if (res.success) persistedCount++;
+      const res = await saveBusinessRecord(biz, bucketUid || undefined);
+      if (res.success || res.persistedLocally) persistedCount++;
       else failedCount++;
-    } catch (err) {
+    } catch {
       failedCount++;
     }
   }

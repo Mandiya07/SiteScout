@@ -1,4 +1,4 @@
-import { BusinessTruthProfile, TruthField, BusinessEvidence, AssociationMethod, TruthLevel } from "../types";
+import type { Business, BusinessTruthProfile, TruthField, BusinessEvidence, AssociationMethod, TruthLevel, RecordClassification, PipelineEligibility } from "../types";
 import { formatSocialProfilesList, getSocialProfilesForBusiness, hasAnySocialProfile } from "./socialProfiles";
 
 // URL Normalization helper
@@ -53,9 +53,51 @@ export interface EvidenceAssociationResult {
   confidence: number;
 }
 
+// Reject generic search/index URLs that do not cite a specific business listing page
+export function isGenericDirectorySearchUrl(urlStr: string | null | undefined): boolean {
+  if (!urlStr || typeof urlStr !== "string") return false;
+  const lower = urlStr.trim().toLowerCase();
+  if (!lower) return false;
+  if (
+    lower.includes("yellowpages.com/search") ||
+    lower.includes("yellowpages.co.za/search") ||
+    lower.includes("yellowpages.co.sz/directory/") ||
+    lower.includes("yell.com/ucs/ucssearchaction") ||
+    lower.includes("google.com/search") ||
+    lower.includes("bing.com/search") ||
+    lower.includes("?search_terms=") ||
+    lower.includes("?keywords=") ||
+    /\/search\/?(\?|$)/i.test(lower)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isEvidenceStale(evidence: any, maxAgeDays: number = 90): boolean {
+  if (!evidence) return false;
+  if (evidence.isStale === true) return true;
+  const dateStr = evidence.lastCheckedAt || evidence.retrievedAt || evidence.checkedAt;
+  if (!dateStr) return false;
+  const ts = Date.parse(dateStr);
+  if (isNaN(ts)) return false;
+  const ageDays = (Date.now() - ts) / (1000 * 60 * 60 * 24);
+  return ageDays > maxAgeDays;
+}
+
 // Determine how strongly an evidence record associates with a target business
 export function resolveEvidenceAssociation(biz: any, evidence: any): EvidenceAssociationResult {
   if (!biz || !evidence) {
+    return { associationMethod: "UNKNOWN", strength: "UNKNOWN", confidence: 0 };
+  }
+
+  const evUrlRaw = evidence?.url || evidence?.sourceUrl;
+  const evTextRaw = (evidence?.excerpt || evidence?.evidenceText || "").toLowerCase();
+  const isGenericUrl = isGenericDirectorySearchUrl(evUrlRaw);
+  const stale = isEvidenceStale(evidence);
+
+  // Generic directory search URLs cannot prove entity existence unless backed by an entity-specific excerpt
+  if (isGenericUrl && evTextRaw.length < 10) {
     return { associationMethod: "UNKNOWN", strength: "UNKNOWN", confidence: 0 };
   }
 
@@ -63,46 +105,54 @@ export function resolveEvidenceAssociation(biz: any, evidence: any): EvidenceAss
   const bizSourceId = biz?.sourceId || biz?.evidence?.sourceId || null;
   const evSourceId = evidence?.sourceId || null;
   if (bizSourceId && evSourceId && bizSourceId === evSourceId) {
+    if (stale) {
+      return { associationMethod: "SOURCE_ID", strength: "WEAK", confidence: 0.45 };
+    }
     return { associationMethod: "SOURCE_ID", strength: "STRONG", confidence: 0.95 };
   }
 
-  // 2. EXACT_URL Match
+  // 2. EXACT_URL Match (Non-generic URL required)
   const bizUrlNorm = normalizeUrl(biz?.sourceUrl || biz?.evidence?.sourceUrls?.[0] || biz?.websiteUrl);
-  const evUrlNorm = normalizeUrl(evidence?.url || evidence?.sourceUrl);
-  if (bizUrlNorm && evUrlNorm && bizUrlNorm === evUrlNorm) {
+  const evUrlNorm = normalizeUrl(evUrlRaw);
+  if (!isGenericUrl && bizUrlNorm && evUrlNorm && bizUrlNorm === evUrlNorm) {
+    if (stale) {
+      return { associationMethod: "EXACT_URL", strength: "WEAK", confidence: 0.45 };
+    }
     return { associationMethod: "EXACT_URL", strength: "STRONG", confidence: 0.90 };
   }
 
   // 3. DOMAIN_MATCH
   const bizDomain = extractDomain(biz?.websiteUrl || biz?.presence?.websiteUrl);
-  const evDomain = extractDomain(evidence?.url || evidence?.sourceUrl);
-  if (bizDomain && evDomain && bizDomain === evDomain && bizDomain.length > 3) {
+  const evDomain = extractDomain(evUrlRaw);
+  if (!isGenericUrl && bizDomain && evDomain && bizDomain === evDomain && bizDomain.length > 3) {
+    if (stale) {
+      return { associationMethod: "DOMAIN_MATCH", strength: "WEAK", confidence: 0.40 };
+    }
     return { associationMethod: "DOMAIN_MATCH", strength: "MODERATE", confidence: 0.75 };
   }
 
   // 4. ENTITY_MATCH (Normalized name + context)
   const normBizName = normalizeEntityName(biz?.name || biz?.businessName);
   const evTitle = normalizeEntityName(evidence?.title || evidence?.sourceTitle || evidence?.sourceName);
-  const evText = (evidence?.evidenceText || "").toLowerCase();
 
-  if (normBizName.length > 2 && (evTitle.includes(normBizName) || normBizName.includes(evTitle) || evText.includes(normBizName))) {
+  if (normBizName.length > 2 && (evTitle.includes(normBizName) || normBizName.includes(evTitle) || evTextRaw.includes(normBizName))) {
     // Check contextual alignment (address / phone / city)
     const bizPhoneDigits = (biz?.phone || "").replace(/\D/g, "");
     const bizAddressNorm = (biz?.address || "").toLowerCase();
-    const phoneMatched = bizPhoneDigits.length > 6 && evText.includes(bizPhoneDigits);
-    const addressMatched = bizAddressNorm.length > 4 && evText.includes(bizAddressNorm.slice(0, 10));
+    const phoneMatched = bizPhoneDigits.length > 6 && evTextRaw.includes(bizPhoneDigits);
+    const addressMatched = bizAddressNorm.length > 4 && evTextRaw.includes(bizAddressNorm.slice(0, 10));
 
-    if (phoneMatched || addressMatched) {
+    if ((phoneMatched || addressMatched) && !stale) {
       return { associationMethod: "ENTITY_MATCH", strength: "MODERATE", confidence: 0.65 };
     }
-    // Name match only without contextual alignment is WEAK
+    // Name match only or stale evidence is WEAK
     return { associationMethod: "ENTITY_MATCH", strength: "WEAK", confidence: 0.40 };
   }
 
   // 5. CONTENT_MATCH (Direct fact in evidence text)
-  if (evText.length > 5) {
+  if (evTextRaw.length > 5) {
     const bizPhoneDigits = (biz?.phone || "").replace(/\D/g, "");
-    if (bizPhoneDigits.length > 6 && evText.includes(bizPhoneDigits)) {
+    if (bizPhoneDigits.length > 6 && evTextRaw.includes(bizPhoneDigits) && !stale) {
       return { associationMethod: "CONTENT_MATCH", strength: "MODERATE", confidence: 0.70 };
     }
   }
@@ -122,21 +172,35 @@ export interface FieldEvidenceResolution {
 
 // Find evidence supporting specific field keys for a business
 export function findEvidenceForBusiness(biz: any, fieldKeys: string[]): FieldEvidenceResolution {
-  const isDemo = biz?.isDemo === true || biz?.dataType === "demo" || biz?.evidence?.verificationStatus === "sample_demo";
+  const isDemo =
+    biz?.isDemo === true ||
+    biz?.dataType === "demo" ||
+    biz?.recordClassification === "SIMULATED" ||
+    biz?.verificationState === "DEMO" ||
+    biz?.evidence?.verificationStatus === "sample_demo";
   if (isDemo) {
     return { evidence: null, associationMethod: "UNKNOWN", strength: "UNKNOWN", confidence: 0, matchCount: 0 };
   }
 
   const evidenceList: any[] = Array.isArray(biz?.evidenceList) ? biz.evidenceList : [];
   
-  // Also include business.evidence object if present and valid
+  // Also include business.evidence object if present, valid, and not generic directory search URL
   const allCandidateSources = [...evidenceList];
-  if (biz?.evidence && typeof biz.evidence === "object" && !allCandidateSources.some(e => e.url === biz.evidence.url)) {
+  const fallbackEvUrl = biz?.evidence?.sourceUrls?.[0] || biz?.sourceUrl || null;
+  if (
+    biz?.evidence &&
+    typeof biz.evidence === "object" &&
+    fallbackEvUrl &&
+    !isGenericDirectorySearchUrl(fallbackEvUrl) &&
+    !allCandidateSources.some(e => (e.url || e.sourceUrl) === fallbackEvUrl)
+  ) {
     allCandidateSources.push({
       sourceType: "BUSINESS_DIRECTORY",
-      url: biz.evidence.sourceUrls?.[0] || biz.sourceUrl || null,
+      url: fallbackEvUrl,
       title: biz.evidence.source || biz.directorySource || "Verified Listing Source",
       retrievedAt: biz.evidence.retrievedAt || biz.evidence.checkedAt || null,
+      lastCheckedAt: biz.evidence.checkedAt || biz.evidence.retrievedAt || null,
+      excerpt: biz.evidence.notes || null,
       supports: ["businessName", "name", "phone", "address", "website", "category"],
       sourceId: biz.evidence.sourceId || biz.sourceId || null
     });
@@ -145,7 +209,7 @@ export function findEvidenceForBusiness(biz: any, fieldKeys: string[]): FieldEvi
   const matches: Array<{ item: any; association: EvidenceAssociationResult }> = [];
 
   for (const item of allCandidateSources) {
-    if (!item) continue;
+    if (!item || isEvidenceStale(item)) continue;
     const supports = Array.isArray(item.supports)
       ? item.supports
       : Array.isArray(item.supportedFields)
@@ -154,8 +218,8 @@ export function findEvidenceForBusiness(biz: any, fieldKeys: string[]): FieldEvi
 
     const explicitFieldSupport = fieldKeys.some(k => supports.includes(k));
     
-    // Check if evidenceText contains direct validation
-    const evText = (item.evidenceText || "").toLowerCase();
+    // Check if excerpt or evidenceText contains direct validation
+    const evText = (item.excerpt || item.evidenceText || "").toLowerCase();
     const textValidates = fieldKeys.some(k => {
       if (k === "phone" && biz?.phone) {
         const digits = biz.phone.replace(/\D/g, "");
@@ -175,20 +239,27 @@ export function findEvidenceForBusiness(biz: any, fieldKeys: string[]): FieldEvi
     }
   }
 
-  // Fallback: If business has verified listing state with explicit sourceUrl and directorySource
-  const isVerifiedListing = biz?.verificationState === "VERIFIED" || biz?.evidence?.verificationStatus === "verified_live_listing";
+  // Fallback: If business has verified listing state with explicit non-generic sourceUrl and fresh directorySource
+  const isVerifiedListing =
+    (biz?.verificationState === "VERIFIED" || biz?.evidence?.verificationStatus === "verified_live_listing") &&
+    !isEvidenceStale(biz?.evidence);
   const primarySourceUrl = biz?.evidence?.sourceUrls?.[0] || biz?.sourceUrl || biz?.evidence?.url || null;
   const defaultDirSource = biz?.directorySource || biz?.evidence?.source || null;
 
-  if (matches.length === 0 && isVerifiedListing && primarySourceUrl && defaultDirSource) {
-    // Only support identity & basic contact if verified listing record
+  if (
+    matches.length === 0 &&
+    isVerifiedListing &&
+    primarySourceUrl &&
+    !isGenericDirectorySearchUrl(primarySourceUrl) &&
+    defaultDirSource
+  ) {
     const baseSupported = ["businessName", "name", "phone", "address", "website", "category"];
     if (fieldKeys.some(k => baseSupported.includes(k))) {
       return {
         evidence: {
           title: defaultDirSource,
           url: primarySourceUrl,
-          retrievedAt: biz?.evidence?.retrievedAt || null,
+          retrievedAt: biz?.evidence?.retrievedAt || biz?.evidence?.checkedAt || null,
           supports: baseSupported
         },
         associationMethod: "EXACT_URL",
@@ -596,23 +667,27 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
       retrievedAt: presence.lastCheckedAt || null, verifiedAt: null
     };
   } else if (!hasWebsite || !websiteUrl) {
-    const isVerifiedListing = biz?.verificationState === "VERIFIED" || biz?.evidence?.verificationStatus === "verified_live_listing";
-    const hasEvidence = Boolean(websiteRes.evidence || biz?.evidence);
-    if (isVerifiedListing && hasEvidence) {
+    const isConfirmedAbsent =
+      presence.websiteStatus === "WEBSITE_CONFIRMED_ABSENT" ||
+      presence.websiteStatus === "CONFIRMED_NO_WEBSITE" ||
+      biz?.websiteStatus === "WEBSITE_CONFIRMED_ABSENT" ||
+      biz?.websiteStatus === "CONFIRMED_NO_WEBSITE";
+    const isVerifiedAudit = Boolean(presence.isAudited || biz?.isAudited) && !isEvidenceStale(biz?.evidence);
+    if ((isConfirmedAbsent || isVerifiedAudit) && (websiteRes.evidence || biz?.evidence)) {
       const dates = resolveDates("VERIFIED", "website", websiteRes.evidence || biz?.evidence);
       websiteField = {
-        label: "Website", key: "website", value: "No website discovered",
-        status: "MISSING", statusText: "✓ No website discovered", level: "VERIFIED",
-        notes: "No website was discovered from the available sources",
-        source: defaultDirSource || "Domain Audit", verificationMethod: "source_match", confidence: 0.90,
+        label: "Website", key: "website", value: "No website discovered (Confirmed absent)",
+        status: "MISSING", statusText: "✓ Confirmed No Website", level: "VERIFIED",
+        notes: "Absence of active website confirmed during verification/audit.",
+        source: defaultDirSource || "Domain Audit", verificationMethod: "website_http_check", confidence: 0.90,
         retrievedAt: dates.retrievedAt, verifiedAt: dates.verifiedAt
       };
     } else {
       websiteField = {
         label: "Website", key: "website", value: "No website discovered",
-        status: "MISSING", statusText: "✓ No website discovered", level: "UNKNOWN",
-        notes: "No website was discovered from the available sources",
-        source: defaultDirSource || "Domain Audit", verificationMethod: null, confidence: null,
+        status: "MISSING", statusText: "? No Website Discovered (Unverified)", level: "UNKNOWN",
+        notes: "No website was discovered in indexed sources; this is not proof that no website exists.",
+        source: defaultDirSource || "Discovery Index", verificationMethod: null, confidence: null,
         retrievedAt: null, verifiedAt: null
       };
     }
@@ -884,18 +959,29 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
       verifiedAt: dates.verifiedAt,
       confidence: determineConfidence("VERIFIED", socialRes)
     };
-  } else if (hasSocial && !isDemo) {
+  } else if (hasSocial && !isDemo && (biz?.isOwnerSocial || biz?.dataType === "business_supplied")) {
     socialField = {
       label: "Social links", key: "socialLinks", value: socialSummaryValue,
-      status: hasDiscoveredSocialUrls ? "CONFIRMED" : "UNCONFIRMED",
-      statusText: hasDiscoveredSocialUrls ? "✓ Confirmed" : "? Unconfirmed Social",
-      level: hasDiscoveredSocialUrls ? "VERIFIED" : "UNKNOWN",
-      notes: hasDiscoveredSocialUrls
-        ? `Public social pages detected: ${discoveredSocialItems.map((s) => s.label).join(", ")}`
-        : "Social media profiles indexed without direct verification",
+      status: "CONFIRMED", statusText: "✓ Owner Supplied", level: "BUSINESS_SUPPLIED",
+      notes: "Social profiles supplied directly by business owner",
+      source: "Business Owner Entry",
       sourceUrl: discoveredSocialItems[0]?.url || null,
-      verificationMethod: hasDiscoveredSocialUrls ? "source_match" : null,
-      confidence: hasDiscoveredSocialUrls ? 0.85 : null,
+      verificationMethod: "business_supplied",
+      confidence: null,
+      retrievedAt: null, verifiedAt: null
+    };
+  } else if (hasSocial && !isDemo) {
+    socialField = {
+      label: "Social links", key: "socialLinks", value: hasDiscoveredSocialUrls ? socialSummaryValue : null,
+      status: "UNCONFIRMED",
+      statusText: "? Unconfirmed Social",
+      level: hasDiscoveredSocialUrls ? "AI_DRAFT" : "UNKNOWN",
+      notes: hasDiscoveredSocialUrls
+        ? `Social page candidate(s) (${discoveredSocialItems.map((s) => s.label).join(", ")}) require direct evidence verification.`
+        : "Social presence flag without traceable profile URL or evidence citation.",
+      sourceUrl: discoveredSocialItems[0]?.url || null,
+      verificationMethod: hasDiscoveredSocialUrls ? "ai_inference" : null,
+      confidence: null,
       retrievedAt: null, verifiedAt: null
     };
   } else {
@@ -908,6 +994,62 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
   }
   socialField = preserveIfStronger("socialLinks", socialField);
 
+  // 12. Business Description (AI_DRAFT unless verified excerpt or owner-supplied)
+  const rawDescription = (biz?.description || "").trim();
+  const descRes = findEvidenceForBusiness(biz, ["description", "businessName", "name"]);
+  const hasDescExcerpt = Boolean(descRes.evidence?.excerpt || descRes.evidence?.evidenceText);
+  let descriptionField: TruthField;
+  if (!rawDescription) {
+    descriptionField = {
+      label: "Description", key: "description", value: null,
+      status: "MISSING", statusText: "❌ Missing", level: "UNKNOWN",
+      notes: "No business description recorded.",
+      confidence: null, verificationMethod: null, retrievedAt: null, verifiedAt: null
+    };
+  } else if (isDemo) {
+    descriptionField = {
+      label: "Description", key: "description", value: rawDescription,
+      status: "UNCONFIRMED", statusText: "? Simulated Copy", level: "AI_DRAFT",
+      notes: "SIMULATED — NOT A REAL BUSINESS description placeholder.",
+      verificationMethod: "ai_inference", confidence: null, retrievedAt: null, verifiedAt: null
+    };
+  } else if (biz?.isOwnerDescription || biz?.dataType === "business_supplied") {
+    descriptionField = {
+      label: "Description", key: "description", value: rawDescription,
+      status: "CONFIRMED", statusText: "✓ Owner Supplied", level: "BUSINESS_SUPPLIED",
+      notes: "Business description supplied directly by business owner.",
+      source: "Business Owner Entry", verificationMethod: "business_supplied",
+      confidence: null, retrievedAt: null, verifiedAt: null
+    };
+  } else if (descRes.evidence && hasDescExcerpt && (descRes.strength === "STRONG" || descRes.strength === "MODERATE")) {
+    const dates = resolveDates("VERIFIED", "description", descRes.evidence);
+    descriptionField = {
+      label: "Description", key: "description", value: rawDescription,
+      status: "CONFIRMED", statusText: "✓ Source Cited", level: "VERIFIED",
+      notes: `Description grounded in retrieved excerpt from ${descRes.evidence.title || descRes.evidence.source || defaultDirSource || "Directory Source"}.`,
+      evidenceId: descRes.evidence.id || null,
+      source: descRes.evidence.title || descRes.evidence.source || defaultDirSource,
+      sourceUrl: descRes.evidence.url || descRes.evidence.sourceUrl || null,
+      sourceId: descRes.evidence.sourceId || null,
+      verificationMethod: determineVerificationMethod("VERIFIED", descRes),
+      retrievedAt: dates.retrievedAt,
+      verifiedAt: dates.verifiedAt,
+      confidence: determineConfidence("VERIFIED", descRes)
+    };
+  } else {
+    descriptionField = {
+      label: "Description", key: "description", value: rawDescription,
+      status: "UNCONFIRMED", statusText: "? AI Draft / Summary", level: "AI_DRAFT",
+      notes: "Generated or unverified summary copy (not directly quoted from a retrieved source excerpt).",
+      source: "AI / Directory Summary",
+      verificationMethod: "ai_inference",
+      confidence: null,
+      retrievedAt: null,
+      verifiedAt: null
+    };
+  }
+  descriptionField = preserveIfStronger("description", descriptionField);
+
   const fieldsList = [
     nameField,
     phoneField,
@@ -919,7 +1061,8 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
     ratingField,
     reviewField,
     emailField,
-    socialField
+    socialField,
+    descriptionField
   ];
 
   const confirmedCount = fieldsList.filter(
@@ -938,6 +1081,14 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
   return {
     id: `btp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
     businessId: biz?.id || "unknown",
+    dataOrigin: isDemo ? "DEMO" : "REAL",
+    recordClassification: isDemo
+      ? "SIMULATED"
+      : (biz?.recordClassification === "GENUINE" ? "GENUINE" : "REQUIRES_REVIEW"),
+    pipelineEligibility: isDemo
+      ? "DEMO_ONLY"
+      : (biz?.pipelineEligibility === "ELIGIBLE" ? "ELIGIBLE" : "REQUIRES_REVIEW"),
+    ...(isDemo ? { demoLabel: "SIMULATED — NOT A REAL BUSINESS" } : {}),
     businessName: nameField,
     phone: phoneField,
     address: addressField,
@@ -949,6 +1100,7 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
     reviews: reviewField,
     email: emailField,
     socialLinks: socialField,
+    description: descriptionField,
     summary: {
       confirmedCount,
       unconfirmedCount,
@@ -957,8 +1109,197 @@ export function buildBusinessTruthProfile(biz: any): BusinessTruthProfile {
       aiDraftCount,
       unknownCount,
       draftPolicy:
-        "Truth Semantics Enforced: VERIFIED facts require evidence backing; BUSINESS-SUPPLIED reflects owner inputs; AI-DRAFT represents unverified suggestions; UNKNOWN/MISSING represents missing or unconfirmed evidence."
+        "Truth Semantics Enforced: VERIFIED facts require non-generic, fresh (<=90d) evidence backing; BUSINESS-SUPPLIED reflects owner inputs; AI-DRAFT represents unverified summaries; UNKNOWN/MISSING represents missing or unconfirmed evidence."
     },
     generatedAt: new Date().toISOString()
   };
 }
+
+export function isSimulatedBusinessRecord(b: Partial<Business> | null | undefined): boolean {
+  if (!b || typeof b !== "object") return false;
+  if (b.isDemo === true) return true;
+  if (b.dataType === "demo") return true;
+  if (b.recordClassification === "SIMULATED") return true;
+  if (b.pipelineEligibility === "DEMO_ONLY") return true;
+  if (b.verificationState === "DEMO") return true;
+  if (b.evidence?.verificationStatus === "sample_demo") return true;
+  if (typeof b.id === "string" && (b.id.startsWith("demo-") || b.id.startsWith("demo_"))) return true;
+  return false;
+}
+
+export function classifyBusinessRecord(business: Partial<Business> | null | undefined): {
+  classification: RecordClassification;
+  eligibility: PipelineEligibility;
+  isSimulated: boolean;
+  reasons: string[];
+} {
+  if (!business || isSimulatedBusinessRecord(business)) {
+    return {
+      classification: "SIMULATED",
+      eligibility: "DEMO_ONLY",
+      isSimulated: true,
+      reasons: ["SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot enter genuine prospect pipelines."]
+    };
+  }
+
+  const reasons: string[] = [];
+  const name = (business.name || "").trim();
+  if (name.length < 2 || name.toLowerCase().includes("sample business")) {
+    reasons.push("Missing or generic business identity.");
+  }
+
+  // Check traceable non-generic evidence
+  const evidenceItems = Array.isArray(business.evidenceList) ? business.evidenceList : [];
+  const hasSpecificEvidenceItem = evidenceItems.some(item => {
+    if (!item) return false;
+    const isGeneric = isGenericDirectorySearchUrl(item.url);
+    const hasExcerpt = Boolean((item.excerpt || item.evidenceText || "").trim().length >= 10);
+    return !isGeneric || hasExcerpt;
+  });
+
+  const hasSpecificSourceUrl = Boolean(business.sourceUrl && !isGenericDirectorySearchUrl(business.sourceUrl));
+  const hasLegacySourceTag = Boolean(
+    business.evidence?.source &&
+    business.evidence?.verificationStatus !== "sample_demo" &&
+    !isGenericDirectorySearchUrl(business.evidence?.sourceUrls?.[0])
+  );
+  const hasDirectorySource = Boolean(business.directorySource && !isGenericDirectorySearchUrl(business.sourceUrl));
+
+  if (!hasSpecificEvidenceItem && !hasSpecificSourceUrl && !hasLegacySourceTag && !hasDirectorySource) {
+    reasons.push("Missing traceable non-generic entity source evidence.");
+  }
+
+  // Check staleness (> 90 days)
+  const allItemsStale = evidenceItems.length > 0 && evidenceItems.every(item => isEvidenceStale(item));
+  const mainEvidenceStale = isEvidenceStale(business.evidence);
+  if (mainEvidenceStale || (allItemsStale && !business.presence?.lastCheckedAt)) {
+    reasons.push("Discovery/audit evidence is stale (>90 days) and requires re-verification.");
+  }
+
+  // Check conflicts
+  if (business.hasConflictingData || (Array.isArray(business.conflicts) && business.conflicts.length > 0)) {
+    reasons.push("Conflicting business data across sources requires owner review.");
+  }
+
+  // Check explicit review / audit state
+  if (business.reviewState === "NEEDS_REVERIFICATION") {
+    reasons.push("Record flagged for re-verification.");
+  }
+
+  const isAuditedDecision = Boolean(
+    business.presence?.isAudited &&
+    (
+      business.presence?.websiteStatus === "CONFIRMED_NO_WEBSITE" ||
+      business.presence?.websiteStatus === "LIVE" ||
+      business.presence?.websiteStatus === "WEBSITE_CONFIRMED" ||
+      business.presence?.websiteStatus === "WEBSITE_VERIFIED" ||
+      business.presence?.websiteStatus === "WEBSITE_CONFIRMED_ABSENT" ||
+      business.presence?.websiteStatus === "BROKEN" ||
+      business.presence?.websiteStatus === "UNREACHABLE" ||
+      business.presence?.websiteStatus === "WEBSITE_UNREACHABLE"
+    )
+  );
+
+  const hasOwnerReview =
+    business.reviewState === "REVIEWED" ||
+    (Array.isArray(business.reviewDecisions) && business.reviewDecisions.length > 0) ||
+    business.qualificationStatus === "QUALIFIED";
+
+  if (!hasOwnerReview && !isAuditedDecision) {
+    reasons.push("Pending owner review or website HTTP audit before prospect pipeline eligibility.");
+  }
+
+  if (reasons.length === 0 && (hasOwnerReview || isAuditedDecision)) {
+    return {
+      classification: "GENUINE",
+      eligibility: "ELIGIBLE",
+      isSimulated: false,
+      reasons: []
+    };
+  }
+
+  return {
+    classification: "REQUIRES_REVIEW",
+    eligibility: "REQUIRES_REVIEW",
+    isSimulated: false,
+    reasons
+  };
+}
+
+export function isExplicitlyUnreviewedForPipeline(business: Partial<Business> | null | undefined): {
+  blocked: boolean;
+  reason?: string;
+} {
+  if (!business) {
+    return { blocked: true, reason: "Missing business record." };
+  }
+  if (isSimulatedBusinessRecord(business)) {
+    return {
+      blocked: true,
+      reason: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot enter real prospect, outreach, proposal, or customer workflows."
+    };
+  }
+  const hasOwnerPass =
+    business.reviewState === "REVIEWED" ||
+    business.qualificationStatus === "QUALIFIED";
+
+  if (business.qualificationStatus === "DISQUALIFIED") {
+    return {
+      blocked: true,
+      reason: "Prospect is DISQUALIFIED and cannot proceed in commercial workflows."
+    };
+  }
+
+  if (
+    !hasOwnerPass &&
+    (
+      business.recordClassification === "REQUIRES_REVIEW" ||
+      business.pipelineEligibility === "REQUIRES_REVIEW" ||
+      business.reviewState === "PENDING" ||
+      business.reviewState === "NEEDS_REVERIFICATION" ||
+      business.qualificationStatus === "NEEDS_REVIEW" ||
+      business.hasConflictingData === true
+    )
+  ) {
+    return {
+      blocked: true,
+      reason: "Owner verification/review is required before this business can enter CRM outreach, proposal, or customer conversion pipelines."
+    };
+  }
+
+  return { blocked: false };
+}
+
+export function checkPipelineEligibility(
+  business: Partial<Business> | null | undefined,
+  targetAction: string = "pipeline action"
+): {
+  eligible: boolean;
+  classification: RecordClassification;
+  eligibility: PipelineEligibility;
+  reason?: string;
+} {
+  const result = classifyBusinessRecord(business);
+  if (result.isSimulated) {
+    return {
+      eligible: false,
+      classification: "SIMULATED",
+      eligibility: "DEMO_ONLY",
+      reason: `Blocked ${targetAction}: SIMULATED — NOT A REAL BUSINESS.`
+    };
+  }
+  if (result.classification === "REQUIRES_REVIEW") {
+    return {
+      eligible: false,
+      classification: "REQUIRES_REVIEW",
+      eligibility: "REQUIRES_REVIEW",
+      reason: `Blocked ${targetAction}: ${result.reasons.join("; ") || "Record requires owner verification/review."}`
+    };
+  }
+  return {
+    eligible: true,
+    classification: "GENUINE",
+    eligibility: "ELIGIBLE"
+  };
+}
+

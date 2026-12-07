@@ -1,7 +1,9 @@
-import { useState, useEffect } from "react";
-import { GeneratedSite, ServiceItem, FAQItem, ImageMetadata } from "../types";
+import { useState, useEffect, useRef } from "react";
+import { GeneratedSite, ServiceItem, FAQItem, ImageMetadata, SaveState, PersistenceSaveResult } from "../types";
 import { getCategoryHeroImage, resolveHeroImageUrl, INLINE_SVG_IMAGE_FALLBACK } from "../lib/heroImages";
 import { normalizeWebsiteSchema } from "../lib/websiteSchema";
+import { getUnconfirmedSiteDraft, clearUnconfirmedSiteDraft, saveUnconfirmedSiteDraft, UnconfirmedSiteDraft } from "../lib/sitePersistence";
+import { getActiveSessionUid } from "../lib/persistenceSync";
 import WebsiteView from "./WebsiteView";
 import PublishingModal from "./PublishingModal";
 import ImagePickerModal from "./ImagePickerModal";
@@ -11,14 +13,18 @@ import {
   Trash2, Plus, ArrowLeft, ArrowRight, Save, Globe, X,
   MapPin, Phone, MessageSquare, ChevronDown, ChevronUp, CheckCircle, Info,
   Undo2, Redo2, ArrowUp, ArrowDown, Image as ImageIcon, Scissors, ShieldCheck, 
-  HelpCircle, Briefcase, Home, Camera, Utensils, Wrench, HeartPulse, Scale, Star, Heart
+  HelpCircle, Briefcase, Home, Camera, Utensils, Wrench, HeartPulse, Scale, Star, Heart,
+  AlertTriangle, RefreshCw, Loader2
 } from "lucide-react";
 
 interface WebsiteEditorProps {
   site: GeneratedSite;
   onBack: () => void;
-  onSave: (updatedSite: GeneratedSite) => void;
+  onSave: (updatedSite: GeneratedSite) => Promise<PersistenceSaveResult<GeneratedSite> | void> | void;
   onPublish: (updatedSite: GeneratedSite) => void;
+  saveState?: SaveState;
+  lastSavedAt?: string;
+  saveError?: string | null;
 }
 
 const sectionLabels: Record<string, string> = {
@@ -37,7 +43,10 @@ export default function WebsiteEditor({
   site: initialSite,
   onBack,
   onSave,
-  onPublish
+  onPublish,
+  saveState: parentSaveState,
+  lastSavedAt: parentLastSavedAt,
+  saveError: parentSaveError
 }: WebsiteEditorProps) {
   // Initialize state with canonical schema parameters
   const [site, setSite] = useState<GeneratedSite>(() => {
@@ -48,6 +57,23 @@ export default function WebsiteEditor({
   const [activeSection, setActiveSection] = useState<string>("content");
   const [activePage, setActivePage] = useState<"home" | "about" | "services" | "gallery" | "blog" | "contact" | "privacy" | "terms" | "404">("home");
   const [saveStatus, setSaveStatus] = useState<string>("");
+  const [localSaveState, setLocalSaveState] = useState<SaveState>(
+    parentSaveState || initialSite.saveState || "SAVED"
+  );
+  const [localSaveError, setLocalSaveError] = useState<string | null>(parentSaveError || null);
+  const [localLastSavedAt, setLocalLastSavedAt] = useState<string | undefined>(
+    parentLastSavedAt || initialSite.lastSavedAt
+  );
+  const [pendingRecoveryDraft, setPendingRecoveryDraft] = useState<UnconfirmedSiteDraft | null>(() => {
+    const uid = getActiveSessionUid();
+    if (!uid || !initialSite?.id) return null;
+    const draft = getUnconfirmedSiteDraft(initialSite.id, uid);
+    if (draft && draft.site && JSON.stringify(draft.site) !== JSON.stringify(initialSite)) {
+      return draft;
+    }
+    return null;
+  });
+  const isSavingRef = useRef<boolean>(false);
   const [showPublishModal, setShowPublishModal] = useState<boolean>(false);
   const [showTruthModal, setShowTruthModal] = useState<boolean>(false);
   const [imagePicker, setImagePicker] = useState<{
@@ -152,9 +178,33 @@ export default function WebsiteEditor({
     }
   };
 
-  // Site state updater
+  // Sync parent save state when external persistence finishes
+  useEffect(() => {
+    if (parentSaveState && localSaveState !== "UNSAVED" && localSaveState !== "SAVING") {
+      setLocalSaveState(parentSaveState);
+    }
+  }, [parentSaveState]);
+
+  useEffect(() => {
+    if (parentLastSavedAt) setLocalLastSavedAt(parentLastSavedAt);
+  }, [parentLastSavedAt]);
+
+  useEffect(() => {
+    if (parentSaveError !== undefined) setLocalSaveError(parentSaveError);
+  }, [parentSaveError]);
+
+  // Site state updater (marks draft UNSAVED and preserves unconfirmed local recovery checkpoint)
   const handleSiteUpdate = (updatedSite: GeneratedSite, skipHistory = false) => {
     setSite(updatedSite);
+    setLocalSaveState("UNSAVED");
+    setLocalSaveError(null);
+    const uid = getActiveSessionUid();
+    if (uid && updatedSite.id) {
+      saveUnconfirmedSiteDraft(updatedSite, uid, {
+        baseVersion: initialSite.version,
+        baseUpdatedAt: initialSite.updatedAt
+      });
+    }
     if (!skipHistory) {
       commitHistory(updatedSite);
     }
@@ -259,19 +309,50 @@ export default function WebsiteEditor({
     handleSiteUpdate({ ...site, faqs: updatedFaqs }, false);
   };
 
-  // Trigger persistent draft save
-  const triggerSave = () => {
-    onSave(site);
-    setSaveStatus("Changes saved successfully to local draft!");
-    setTimeout(() => setSaveStatus(""), 3000);
+  // Trigger persistent draft save with explicit cloud confirmation & duplicate-submit protection
+  const triggerSave = async () => {
+    if (isSavingRef.current) return;
+    isSavingRef.current = true;
+    setLocalSaveState("SAVING");
+    setLocalSaveError(null);
+    setSaveStatus("");
+    try {
+      const res = await Promise.resolve(onSave(site));
+      if (res && typeof res === "object" && "saveState" in res) {
+        setLocalSaveState(res.saveState);
+        if (res.lastSavedAt) setLocalLastSavedAt(res.lastSavedAt);
+        if (res.error) setLocalSaveError(res.error);
+        if (res.data && res.persistedToFirestore) {
+          setSite(normalizeWebsiteSchema(res.data));
+        }
+        if (res.saveState === "SAVED") {
+          setSaveStatus("Saved to Cloud & Local");
+          setPendingRecoveryDraft(null);
+        } else if (res.saveState === "SYNC_PENDING") {
+          setSaveStatus("Saved locally — pending cloud sync");
+        } else {
+          setSaveStatus("");
+        }
+      } else {
+        setLocalSaveState("SAVED");
+        setLocalLastSavedAt(new Date().toISOString());
+        setSaveStatus("Draft save requested");
+      }
+      setTimeout(() => setSaveStatus(""), 3500);
+    } catch (err: any) {
+      setLocalSaveState("SAVE_FAILED");
+      setLocalSaveError(err?.message || "Failed to save draft. Your local edits are preserved.");
+    } finally {
+      isSavingRef.current = false;
+    }
   };
 
   // Run Content Integrity & Compliance Audit
-  const handleRunIntegrityCheck = () => {
+  const handleRunIntegrityCheck = async () => {
     const normalized = normalizeWebsiteSchema(site, null, false);
     setSite(normalized);
     commitHistory(normalized);
-    onSave(normalized);
+    await Promise.resolve(onSave(normalized));
     const report = normalized.contentIntegrity;
     if (report && (report.unverifiedPricesSanitizedCount > 0 || report.liabilityClaimsSanitizedCount > 0)) {
       setSaveStatus(`Sanitized ${report.unverifiedPricesSanitizedCount} unverified price(s) & ${report.liabilityClaimsSanitizedCount} liability claim(s)!`);
@@ -632,11 +713,32 @@ export default function WebsiteEditor({
           </button>
         </div>
 
-        {/* Draft Saving Status notification */}
+        {/* Draft Saving Status notification & Recovery actions */}
         <div className="flex items-center space-x-2 sm:space-x-3">
-          {saveStatus && (
-            <span className="hidden md:inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-100 dark:bg-emerald-950/20 dark:text-emerald-400 dark:border-emerald-900/30 animate-fade-in">
-              <CheckCircle className="h-3.5 w-3.5" /> {saveStatus}
+          {localSaveState === "SAVING" ? (
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 bg-blue-50 px-2.5 py-1 rounded-full border border-blue-100 dark:bg-blue-950/30 dark:text-blue-400 dark:border-blue-900/40">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Saving...
+            </span>
+          ) : localSaveState === "SAVE_FAILED" || localSaveState === "SYNC_FAILED" ? (
+            <button
+              type="button"
+              onClick={triggerSave}
+              title={localSaveError || "Save failed — click to retry"}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 px-2.5 py-1 rounded-full border border-rose-200 dark:bg-rose-950/30 dark:text-rose-300 dark:border-rose-900/40 cursor-pointer"
+            >
+              <AlertTriangle className="h-3.5 w-3.5" /> Save Failed — Retry
+            </button>
+          ) : localSaveState === "SYNC_PENDING" ? (
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-200 dark:bg-amber-950/30 dark:text-amber-300 dark:border-amber-900/40">
+              <RefreshCw className="h-3 w-3" /> Pending Sync
+            </span>
+          ) : localSaveState === "UNSAVED" ? (
+            <span className="hidden md:inline-flex items-center gap-1 text-xs font-semibold text-amber-700 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-200 dark:bg-amber-950/30 dark:text-amber-300 dark:border-amber-900/40">
+              Unsaved edits
+            </span>
+          ) : (
+            <span className="hidden md:inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-100 dark:bg-emerald-950/20 dark:text-emerald-400 dark:border-emerald-900/30">
+              <CheckCircle className="h-3.5 w-3.5" /> {saveStatus || (localLastSavedAt ? `Saved ${new Date(localLastSavedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : "Saved")}
             </span>
           )}
           <button
@@ -657,9 +759,10 @@ export default function WebsiteEditor({
           </button>
           <button
             onClick={triggerSave}
-            className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 transition-all cursor-pointer"
+            disabled={localSaveState === "SAVING"}
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 transition-all cursor-pointer disabled:opacity-50"
           >
-            <Save className="h-3.5 w-3.5" /> Save Draft
+            <Save className="h-3.5 w-3.5" /> {localSaveState === "SAVING" ? "Saving..." : "Save Draft"}
           </button>
           <button
             onClick={() => setShowPublishModal(true)}
@@ -669,6 +772,64 @@ export default function WebsiteEditor({
           </button>
         </div>
       </div>
+
+      {/* Explicit Save Error or Unconfirmed Local Draft Recovery Banner */}
+      {(localSaveError || pendingRecoveryDraft) && (
+        <div className="px-6 py-2.5 bg-amber-50 dark:bg-amber-950/30 border-b border-amber-200 dark:border-amber-900/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+          {localSaveError ? (
+            <div className="flex items-center gap-2 text-rose-700 dark:text-rose-300 font-semibold">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>{localSaveError} Your current edits remain intact in the editor.</span>
+            </div>
+          ) : pendingRecoveryDraft ? (
+            <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 font-semibold">
+              <Info className="h-4 w-4 shrink-0" />
+              <span>
+                Unsaved local draft found from {new Date(pendingRecoveryDraft.savedAt).toLocaleString()}. Restore or discard?
+              </span>
+            </div>
+          ) : null}
+          <div className="flex items-center gap-2">
+            {pendingRecoveryDraft && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const restored = normalizeWebsiteSchema(pendingRecoveryDraft.site);
+                    setSite(restored);
+                    commitHistory(restored);
+                    setLocalSaveState("UNSAVED");
+                    setPendingRecoveryDraft(null);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+                >
+                  Restore Draft
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const uid = getActiveSessionUid();
+                    if (uid) clearUnconfirmedSiteDraft(site.id, uid);
+                    setPendingRecoveryDraft(null);
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-semibold cursor-pointer"
+                >
+                  Discard
+                </button>
+              </>
+            )}
+            {localSaveError && (
+              <button
+                type="button"
+                onClick={triggerSave}
+                className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+              >
+                Retry Save
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main content grid split */}
       <div className="flex flex-1 overflow-hidden">

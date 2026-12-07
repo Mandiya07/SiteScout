@@ -5,7 +5,9 @@ import {
   QualificationOverrideRecord,
   OpportunityScoreExplanation,
   QualificationAuditEvent,
-  QualificationDecisionType
+  QualificationDecisionType,
+  RecordClassification,
+  PipelineEligibility
 } from "../types";
 import { calculateExplainableOpportunityScore } from "./prospectCrm";
 import { 
@@ -13,6 +15,16 @@ import {
   extractCriteriaSnapshot, 
   recordQualificationAuditEvent 
 } from "./prospectQualificationAudit";
+import {
+  isSimulatedBusinessRecord,
+  classifyBusinessRecord,
+  checkPipelineEligibility,
+  isGenericDirectorySearchUrl,
+  isEvidenceStale
+} from "./businessTruth";
+
+export { isSimulatedBusinessRecord, classifyBusinessRecord, checkPipelineEligibility };
+export type { RecordClassification, PipelineEligibility };
 
 /**
  * MICRO-PHASE 11B: PROSPECT QUALIFICATION AND EVIDENCE-BASED PRIORITIZATION ENGINE
@@ -40,6 +52,63 @@ export function evaluateProspectQualification(
   opportunityExplanation?: OpportunityScoreExplanation,
   options?: QualificationEvaluationOptions
 ): ProspectQualificationResult {
+  // Hard Quarantine Guardrail: Simulated / Demo records may NEVER qualify or rank
+  if (isSimulatedBusinessRecord(business)) {
+    return {
+      status: "DISQUALIFIED",
+      qualificationScore: 0,
+      isManualOverride: false,
+      overrideHistory: [],
+      criteria: {
+        identityRelevance: {
+          code: "ID_RELEVANCE",
+          label: "Business Identity & Relevance",
+          passed: false,
+          scoreContribution: 0,
+          explanation: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot pass identity verification.",
+          isMandatory: true
+        },
+        opportunityEvidence: {
+          code: "OPP_EVIDENCE",
+          label: "Documented Website Opportunity",
+          passed: false,
+          scoreContribution: 0,
+          explanation: "Simulated sandbox record excluded from genuine opportunity assessment.",
+          isMandatory: true
+        },
+        evidenceConfidence: {
+          code: "EVID_CONFIDENCE",
+          label: "Evidence Freshness & Confidence",
+          passed: false,
+          scoreContribution: 0,
+          explanation: "No genuine external evidence.",
+          isMandatory: false
+        },
+        contactability: {
+          code: "CONTACTABILITY",
+          label: "Direct Contact Coordinates",
+          passed: false,
+          scoreContribution: 0,
+          explanation: "Simulated contact coordinates quarantined from outreach.",
+          isMandatory: true
+        },
+        serviceFit: {
+          code: "SERVICE_FIT",
+          label: "Service Deficit Alignment",
+          passed: false,
+          scoreContribution: 0,
+          explanation: "Not applicable to simulated records.",
+          isMandatory: false
+        }
+      },
+      qualificationReason: "SIMULATED — NOT A REAL BUSINESS: Demo/synthetic records cannot be qualified.",
+      disqualificationReasons: ["SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records are quarantined from real prospect qualification."],
+      prioritizationRank: 0,
+      prioritizationExplanation: "Rank: 0. Simulated demo record excluded from real qualification queues.",
+      calculatedAt: new Date().toISOString()
+    };
+  }
+
   const opp = opportunityExplanation || calculateExplainableOpportunityScore(
     business.presence,
     business.rating,
@@ -153,6 +222,34 @@ export function evaluateProspectQualification(
   // Conflict Detection Check
   if (business.hasConflictingData && business.conflicts && business.conflicts.length > 0) {
     reviewTriggers.push(`Conflicting data detected: ${business.conflicts.join("; ")}`);
+  }
+
+  // Generic-only URL, missing traceable evidence, staleness, and unreviewed discovery gates (20A-1)
+  const evidenceItems = Array.isArray(business.evidenceList) ? business.evidenceList : [];
+  const hasSpecificEvidenceItem = evidenceItems.some(ev => {
+    const isGeneric = isGenericDirectorySearchUrl(ev?.url);
+    const hasExcerpt = Boolean((ev?.excerpt || ev?.evidenceText || "").trim().length >= 10);
+    return !isGeneric || hasExcerpt;
+  });
+  const hasSpecificSourceUrl = Boolean(business.sourceUrl && !isGenericDirectorySearchUrl(business.sourceUrl));
+  const hasTraceableSource = hasSpecificEvidenceItem || hasSpecificSourceUrl || Boolean(business.evidence?.source) || Boolean(business.directorySource);
+  if (!hasTraceableSource && !business.presence?.isAudited) {
+    reviewTriggers.push("Missing traceable non-generic source reference; owner verification required.");
+  }
+
+  if (
+    evidenceFreshness !== "STALE" &&
+    (isEvidenceStale(business.evidence) || (evidenceItems.length > 0 && evidenceItems.every(ev => isEvidenceStale(ev))))
+  ) {
+    reviewTriggers.push("Evidence item is stale (> 90 days old); re-verification required.");
+  }
+
+  if (
+    (business.reviewState === "PENDING" || business.reviewState === "NEEDS_REVERIFICATION") &&
+    !business.presence?.isAudited &&
+    business.presence?.websiteStatus !== "CONFIRMED_NO_WEBSITE"
+  ) {
+    reviewTriggers.push("Unreviewed discovery lead requires owner verification or HTTP audit before qualification.");
   }
 
   // Calculate Base Qualification Score (0 - 100)
@@ -294,6 +391,18 @@ export function applyQualificationOverride(
   reason: string,
   user: { uid: string; displayName?: string; email?: string; role?: string }
 ): Business {
+  if (isSimulatedBusinessRecord(business)) {
+    const disqResult = evaluateProspectQualification(business);
+    return {
+      ...business,
+      recordClassification: "SIMULATED",
+      pipelineEligibility: "DEMO_ONLY",
+      qualificationStatus: "DISQUALIFIED",
+      qualificationScore: 0,
+      prioritizationRank: 0,
+      qualificationResult: disqResult
+    };
+  }
   const currentResult = business.qualificationResult || evaluateProspectQualification(business);
   const originalAutoStatus = currentResult.activeOverride?.originalAutoStatus || currentResult.status;
   const previousStatus = currentResult.status;

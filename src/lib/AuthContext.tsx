@@ -2,6 +2,7 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User, signOut } from 'firebase/auth';
 import { auth, onAuthStateChanged, db, getDoc, doc, setDoc, serverTimestamp, handleFirestoreError, OperationType } from './firebase';
 import { UserSession } from '../types';
+import { flushPendingSyncQueue, scrubGlobalUnscopedKeys, setActiveSessionUid } from './persistenceSync';
 
 interface AuthContextType {
   user: UserSession | null;
@@ -21,78 +22,91 @@ const AuthContext = createContext<AuthContextType>({
 
 export const useAuth = () => useContext(AuthContext);
 
+const ALLOW_LOCAL_DEV_PREVIEW =
+  import.meta.env.DEV && import.meta.env.VITE_ENABLE_DEV_PREVIEW_AUTH === 'true';
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [user, setUser] = useState<UserSession | null>(() => {
-    try {
-      if (typeof window !== 'undefined') {
-        const stored = localStorage.getItem('sitescout_preview_user');
-        if (stored) {
-          return JSON.parse(stored);
-        }
-      }
-    } catch (e) {}
-    return null;
-  });
+  const [user, setUser] = useState<UserSession | null>(null);
   const [loading, setLoading] = useState(true);
 
   const loginAsPreviewAdmin = () => {
+    // Strictly disabled in production and unless explicitly opted in during local development
+    if (!ALLOW_LOCAL_DEV_PREVIEW) {
+      console.warn('Preview authentication is disabled. Sign in with Firebase Authentication.');
+      return;
+    }
     const adminUser: UserSession = {
-      uid: 'preview_super_admin',
-      email: 'siphom.yati@gmail.com',
-      name: 'Sipho M. (Super Admin)',
-      role: 'Admin',
-      subscription: 'Agency VIP',
-      isVerified: true
+      uid: 'local_dev_preview',
+      email: 'dev-preview@localhost.localdomain',
+      name: 'Local Dev Preview',
+      role: 'User',
+      subscription: 'Pro Plan',
+      isVerified: false
     };
-    try {
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('sitescout_preview_user', JSON.stringify(adminUser));
-      }
-    } catch (e) {}
+    setActiveSessionUid(adminUser.uid);
     setUser(adminUser);
   };
 
   const logout = async () => {
     try {
-      if (typeof window !== 'undefined') {
-        localStorage.removeItem('sitescout_preview_user');
-      }
+      scrubGlobalUnscopedKeys();
       await signOut(auth);
     } catch (err) {
       console.error('Logout error:', err);
     } finally {
+      setActiveSessionUid(null);
       setUser(null);
     }
   };
 
   useEffect(() => {
+    // Scrub any legacy unscoped caches immediately on startup
+    scrubGlobalUnscopedKeys();
+
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser: User | null) => {
       if (firebaseUser) {
+        // Switch active persistence session UID immediately (clears prior user caches & advances generation)
+        setActiveSessionUid(firebaseUser.uid);
+
+        let role: 'Admin' | 'User' = 'User';
         try {
+          // Check verified Firebase custom claims first
+          const tokenResult = await firebaseUser.getIdTokenResult();
+          const claims: Record<string, any> = tokenResult?.claims || {};
+          const claimRole = typeof claims.role === 'string' ? claims.role.toUpperCase() : '';
+          const hasAdminClaim =
+            claims.admin === true ||
+            claims.superAdmin === true ||
+            claimRole === 'ADMIN' ||
+            claimRole === 'SUPER_ADMIN' ||
+            claimRole === 'MANAGER';
+
+          if (hasAdminClaim) {
+            role = 'Admin';
+          }
+
           const userDocRef = doc(db, 'users', firebaseUser.uid);
           const userDoc = await getDoc(userDocRef);
-          const isAdminEmail = firebaseUser.email === 'siphom.yati@gmail.com';
-          let role: 'Admin' | 'User' = isAdminEmail ? 'Admin' : 'User';
-          
+
           if (userDoc.exists()) {
-            const dataRole = userDoc.data().role;
-            if (dataRole === 'admin' || dataRole === 'Admin' || isAdminEmail) {
+            const dataRole = String(userDoc.data().role || '').toUpperCase();
+            if (dataRole === 'ADMIN' || dataRole === 'SUPER_ADMIN') {
               role = 'Admin';
             }
           } else {
-            // Ensure default user document exists
+            // Ensure default user document exists (never self-grant admin)
             try {
               await setDoc(userDocRef, {
                 email: firebaseUser.email || '',
                 displayName: firebaseUser.displayName || 'User',
-                role: isAdminEmail ? 'admin' : 'User',
+                role: 'user',
                 createdAt: serverTimestamp()
               }, { merge: true });
             } catch (createErr) {
               handleFirestoreError(createErr, OperationType.CREATE, `users/${firebaseUser.uid}`);
             }
           }
-          
+
           const newSession: UserSession = {
             uid: firebaseUser.uid,
             email: firebaseUser.email || '',
@@ -102,45 +116,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             isVerified: firebaseUser.emailVerified
           };
           setUser(newSession);
-          try {
-            if (typeof window !== 'undefined') {
-              localStorage.setItem('sitescout_preview_user', JSON.stringify(newSession));
-            }
-          } catch (e) {}
+          // Best-effort sync replay of any queued offline writes owned by this UID
+          flushPendingSyncQueue(firebaseUser.uid).catch(() => {});
         } catch (error) {
           handleFirestoreError(error, OperationType.GET, `users/${firebaseUser.uid}`);
-          const isAdminEmail = firebaseUser.email === 'siphom.yati@gmail.com';
           const fallbackSession: UserSession = {
             uid: firebaseUser.uid,
             email: firebaseUser.email || '',
             name: firebaseUser.displayName || 'User',
-            role: isAdminEmail ? 'Admin' : 'User',
+            role,
             subscription: 'Pro Plan',
             isVerified: firebaseUser.emailVerified
           };
           setUser(fallbackSession);
-          try {
-            if (typeof window !== 'undefined') {
-              localStorage.setItem('sitescout_preview_user', JSON.stringify(fallbackSession));
-            }
-          } catch (e) {}
         }
       } else {
-        // If Firebase user is not signed in, check if a preview user is in localStorage
-        try {
-          if (typeof window !== 'undefined') {
-            const stored = localStorage.getItem('sitescout_preview_user');
-            if (stored) {
-              setUser(JSON.parse(stored));
-            } else {
-              setUser(null);
-            }
-          } else {
-            setUser(null);
-          }
-        } catch (e) {
-          setUser(null);
-        }
+        setActiveSessionUid(null);
+        setUser(null);
       }
       setLoading(false);
     });
@@ -154,4 +146,3 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     </AuthContext.Provider>
   );
 };
-

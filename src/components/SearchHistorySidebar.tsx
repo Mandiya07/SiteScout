@@ -1,5 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { History, Search, RefreshCw, Trash2, Globe, Clock, MapPin } from 'lucide-react';
+import {
+  getActiveSessionUid,
+  readScopedStorageJSON,
+  removeScopedStorageKey,
+  writeScopedStorageJSON
+} from '../lib/persistenceSync';
 
 export interface SearchHistoryItem {
   id: string;
@@ -20,10 +26,13 @@ interface SearchHistorySidebarProps {
 const STORAGE_KEY = 'sitescout_search_history_v1';
 const MAX_HISTORY_ITEMS = 5;
 
-export function addSearchHistoryItem(item: Omit<SearchHistoryItem, 'id' | 'timestamp'>) {
+export function addSearchHistoryItem(item: Omit<SearchHistoryItem, 'id' | 'timestamp'>, uid?: string | null) {
   try {
-    const existingRaw = localStorage.getItem(STORAGE_KEY);
-    let history: SearchHistoryItem[] = existingRaw ? JSON.parse(existingRaw) : [];
+    const activeUid = uid ?? getActiveSessionUid();
+    if (!activeUid) return;
+
+    const existing = readScopedStorageJSON<SearchHistoryItem[]>(STORAGE_KEY, activeUid);
+    let history: SearchHistoryItem[] = Array.isArray(existing) ? existing : [];
 
     // Ensure no synthetic/demo queries are added
     if (item.category?.toLowerCase().includes('demo') || item.city?.toLowerCase().includes('demo')) {
@@ -47,9 +56,9 @@ export function addSearchHistoryItem(item: Omit<SearchHistoryItem, 'id' | 'times
     history.unshift(newItem);
     history = history.slice(0, MAX_HISTORY_ITEMS);
 
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(history));
+    writeScopedStorageJSON(STORAGE_KEY, history, activeUid);
   } catch (err) {
-    console.warn("Failed to update search history in localStorage:", err);
+    console.warn("Failed to update search history:", err);
   }
 }
 
@@ -61,14 +70,18 @@ export const SearchHistorySidebar: React.FC<SearchHistorySidebarProps> = ({
 
   const loadHistory = () => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          // Filter out any mock/synthetic entries just in case
-          const clean = parsed.filter(h => !h.category?.toLowerCase().includes('demo') && h.resultCount > 0);
-          setHistory(clean.slice(0, MAX_HISTORY_ITEMS));
-        }
+      const activeUid = getActiveSessionUid();
+      if (!activeUid) {
+        setHistory([]);
+        return;
+      }
+      const parsed = readScopedStorageJSON<SearchHistoryItem[]>(STORAGE_KEY, activeUid);
+      if (Array.isArray(parsed)) {
+        // Filter out any mock/synthetic entries just in case
+        const clean = parsed.filter(h => !h.category?.toLowerCase().includes('demo') && h.resultCount > 0);
+        setHistory(clean.slice(0, MAX_HISTORY_ITEMS));
+      } else {
+        setHistory([]);
       }
     } catch (err) {
       console.warn("Failed to load search history:", err);
@@ -83,7 +96,10 @@ export const SearchHistorySidebar: React.FC<SearchHistorySidebarProps> = ({
 
   const clearHistory = () => {
     try {
-      localStorage.removeItem(STORAGE_KEY);
+      const activeUid = getActiveSessionUid();
+      if (activeUid) {
+        removeScopedStorageKey(STORAGE_KEY, activeUid);
+      }
       setHistory([]);
     } catch (err) {
       console.warn("Failed to clear history:", err);

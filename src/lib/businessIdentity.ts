@@ -1,5 +1,5 @@
 import { Business, EvidenceItem, CanonicalSalesStage } from "../types";
-import { normalizeUrl, extractDomain, normalizeEntityName } from "./businessTruth";
+import { normalizeUrl, extractDomain, normalizeEntityName, isSimulatedBusinessRecord } from "./businessTruth";
 import { hasAnySocialProfile, mergeSocialProfiles } from "./socialProfiles";
 
 /**
@@ -311,7 +311,7 @@ export interface IdentityMatchResult {
 export function areEntityNamesCompatible(nameA?: string | null, nameB?: string | null): boolean {
   const normA = normalizeEntityName(nameA);
   const normB = normalizeEntityName(nameB);
-  if (!normA || !normB) return true;
+  if (!normA || !normB) return false;
   if (normA === normB) return true;
   if (normA.length >= 4 && normB.length >= 4) {
     if (normA.includes(normB) || normB.includes(normA)) return true;
@@ -370,10 +370,24 @@ export function matchBusinessRecord(
     return { matched: false, matchType: "NO_MATCH", confidence: 0 };
   }
 
+  const isRecordSimulated = (r: Partial<Business>): boolean =>
+    r.isDemo === true ||
+    r.dataType === "demo" ||
+    r.recordClassification === "SIMULATED" ||
+    r.verificationState === "DEMO" ||
+    (typeof r.id === "string" && r.id.startsWith("demo-"));
+
+  // Partition SIMULATED vs genuine records so a simulated record NEVER merges with a genuine business
+  const candSim = isRecordSimulated(candidate);
+  const pool = existingBusinesses.filter(b => isRecordSimulated(b) === candSim);
+  if (pool.length === 0) {
+    return { matched: false, matchType: "NO_MATCH", confidence: 0 };
+  }
+
   const candidateDet = resolveDeterministicBusinessId(candidate);
 
   // 1. Direct ID / Key Match
-  const directIdMatch = existingBusinesses.find(b => b.id === candidate.id || b.id === candidateDet.businessId);
+  const directIdMatch = pool.find(b => b.id === candidate.id || b.id === candidateDet.businessId);
   if (directIdMatch) {
     return {
       matched: true,
@@ -387,7 +401,7 @@ export function matchBusinessRecord(
   if ((candidate as any).sourceId) {
     const candSourceId = String((candidate as any).sourceId).trim();
     if (candSourceId.length > 3) {
-      const sourceIdMatch = existingBusinesses.find(b => {
+      const sourceIdMatch = pool.find(b => {
         const bSourceId = (b as any).sourceId ? String((b as any).sourceId).trim() : "";
         return bSourceId === candSourceId && areEntityNamesCompatible(candidate.name, b.name);
       });
@@ -405,7 +419,7 @@ export function matchBusinessRecord(
   if (candidate.sourceUrl || candidate.evidence?.sourceUrls?.[0]) {
     const candidateSrc = normalizeUrl(candidate.sourceUrl || candidate.evidence?.sourceUrls?.[0]);
     if (candidateSrc) {
-      const sourceMatch = existingBusinesses.find(b => {
+      const sourceMatch = pool.find(b => {
         const bSrc = normalizeUrl(b.sourceUrl || b.evidence?.sourceUrls?.[0]);
         return bSrc && bSrc === candidateSrc && areEntityNamesCompatible(candidate.name, b.name);
       });
@@ -424,7 +438,7 @@ export function matchBusinessRecord(
   const candidateOwnDomain = getCanonicalDomain((candidate as any).websiteUrl || candidate.presence?.websiteUrl);
   const candidateSrcDomain = candidateOwnDomain || getCanonicalDomain(candidate.sourceUrl);
   if (candidateSrcDomain) {
-    const domainMatch = existingBusinesses.find(b => {
+    const domainMatch = pool.find(b => {
       const bOwnDomain = getCanonicalDomain((b as any).websiteUrl || b.presence?.websiteUrl);
       const bDomain = bOwnDomain || getCanonicalDomain(b.sourceUrl);
       if (!bDomain || bDomain !== candidateSrcDomain) return false;
@@ -445,7 +459,7 @@ export function matchBusinessRecord(
   // 4. Phone Number Match
   const candidatePhone = normalizePhoneNumber(candidate.phone);
   if (candidatePhone) {
-    const phoneMatch = existingBusinesses.find(b =>
+    const phoneMatch = pool.find(b =>
       arePhoneDigitsEquivalent(b.phone, candidatePhone) && areEntityNamesCompatible(candidate.name, b.name)
     );
     if (phoneMatch) {
@@ -461,7 +475,7 @@ export function matchBusinessRecord(
   // 4B. Email Match (same non-generic email + compatible name)
   const candidateEmail = extractNormalizedEmail(candidate.email);
   if (candidateEmail) {
-    const emailMatch = existingBusinesses.find(b => {
+    const emailMatch = pool.find(b => {
       const bEmail = extractNormalizedEmail(b.email);
       return bEmail === candidateEmail && areEntityNamesCompatible(candidate.name, b.name);
     });
@@ -479,7 +493,7 @@ export function matchBusinessRecord(
   const candName = normalizeEntityName(candidate.name);
   const candAddr = normalizeAddress(candidate.address);
   if (candName.length >= 3 && candAddr.length >= 4) {
-    const nameAddrMatch = existingBusinesses.find(b => {
+    const nameAddrMatch = pool.find(b => {
       const bName = normalizeEntityName(b.name);
       if (bName !== candName) return false;
       const bPhone = normalizePhoneNumber(b.phone);
@@ -500,7 +514,7 @@ export function matchBusinessRecord(
   // 6. Name collision check: Same name but different location or phone!
   // MUST NOT AUTO-MERGE: Flag as ambiguous
   if (candName.length >= 3) {
-    const sameNameDiffLocation = existingBusinesses.find(b => {
+    const sameNameDiffLocation = pool.find(b => {
       const bName = normalizeEntityName(b.name);
       if (bName !== candName) return false;
       const bAddr = normalizeAddress(b.address);
@@ -568,13 +582,42 @@ export function mergeBusinessRecords(
     merged.verificationState = existing.verificationState || incoming.verificationState || "CANDIDATE";
   }
 
+  const conflictNotes: string[] = Array.isArray(existing.conflicts) ? [...existing.conflicts] : [];
+  if (Array.isArray(incoming.conflicts)) {
+    for (const c of incoming.conflicts) {
+      if (c && !conflictNotes.includes(c)) conflictNotes.push(c);
+    }
+  }
+
   // 3. Contact Information Protection & Enrichment
   if (incoming.phone && incoming.phone !== "Unlisted") {
-    if (!isExistingVerified || isIncomingVerified || !existing.phone || existing.phone === "Unlisted") {
+    const existingPhoneNorm = normalizePhoneNumber(existing.phone);
+    const incomingPhoneNorm = normalizePhoneNumber(incoming.phone);
+    if (existingPhoneNorm && incomingPhoneNorm && !arePhoneDigitsEquivalent(existingPhoneNorm, incomingPhoneNorm)) {
+      conflictNotes.push(`Conflicting phone numbers across sources (${existing.phone} vs ${incoming.phone})`);
+      merged.hasConflictingData = true;
+      merged.reviewState = "NEEDS_REVERIFICATION";
+      merged.recordClassification = "REQUIRES_REVIEW";
+      merged.pipelineEligibility = "REQUIRES_REVIEW";
+    } else if (!isExistingVerified || isIncomingVerified || !existing.phone || existing.phone === "Unlisted") {
       merged.phone = incoming.phone;
     }
   } else if (existing.phone && existing.phone !== "Unlisted") {
     merged.phone = existing.phone;
+  }
+
+  const existingDomain = getCanonicalDomain((existing as any).websiteUrl || existing.presence?.websiteUrl);
+  const incomingDomain = getCanonicalDomain((incoming as any).websiteUrl || incoming.presence?.websiteUrl);
+  if (existingDomain && incomingDomain && existingDomain !== incomingDomain) {
+    conflictNotes.push(`Conflicting website domains across sources (${existingDomain} vs ${incomingDomain})`);
+    merged.hasConflictingData = true;
+    merged.reviewState = "NEEDS_REVERIFICATION";
+    merged.recordClassification = "REQUIRES_REVIEW";
+    merged.pipelineEligibility = "REQUIRES_REVIEW";
+  }
+
+  if (conflictNotes.length > 0) {
+    merged.conflicts = Array.from(new Set(conflictNotes));
   }
 
   if (incoming.email && incoming.email.includes("@")) {
@@ -612,14 +655,18 @@ export function mergeBusinessRecords(
   // 6. Pipeline & Lifecycle Protection (Preserve advanced salesStage)
   const STAGE_RANKS: Record<string, number> = {
     DISCOVERED: 1,
+    NEW_PROSPECT: 1,
     VERIFICATION_REQUIRED: 2,
     VERIFIED: 3,
     AUDIT_COMPLETE: 4,
     OPPORTUNITY_IDENTIFIED: 5,
+    QUALIFIED: 5,
     WEBSITE_GENERATED: 6,
     PREVIEW_READY: 7,
     PREVIEW_SENT: 8,
+    CONTACTED: 8,
     ENGAGED: 9,
+    DISCOVERY: 10,
     FOLLOW_UP: 10,
     PROPOSAL_SENT: 11,
     NEGOTIATION: 12,
@@ -660,13 +707,33 @@ export function mergeBusinessRecords(
     merged.pipelineBranch = incoming.pipelineBranch;
   }
   if (incoming.isDemo !== undefined) {
-    merged.isDemo = incoming.isDemo;
+    if (existing.isDemo === false && existing.dataType === "real" && incoming.isDemo === true) {
+      // Never allow simulated flag to overwrite an existing real record
+    } else {
+      merged.isDemo = incoming.isDemo;
+    }
   }
   if (incoming.dataType !== undefined) {
-    merged.dataType = incoming.dataType;
+    if (existing.dataType === "real" && incoming.dataType === "demo") {
+      // Preserve real dataType
+    } else {
+      merged.dataType = incoming.dataType;
+    }
   }
-  if (incoming.evidence !== undefined) {
-    merged.evidence = incoming.evidence;
+  if (incoming.evidence !== undefined || existing.evidence !== undefined) {
+    const unionUrls = Array.from(
+      new Set([
+        ...(existing.evidence?.sourceUrls || []),
+        ...(incoming.evidence?.sourceUrls || []),
+        ...(existing.sourceUrl ? [existing.sourceUrl] : []),
+        ...(incoming.sourceUrl ? [incoming.sourceUrl] : [])
+      ].filter(Boolean))
+    );
+    merged.evidence = {
+      ...(existing.evidence || {}),
+      ...(incoming.evidence || {}),
+      ...(unionUrls.length > 0 ? { sourceUrls: unionUrls } : {})
+    } as any;
   }
   if (incoming.directorySource !== undefined) {
     merged.directorySource = incoming.directorySource;
@@ -762,7 +829,11 @@ export function mergeBusinessRecords(
   if (combinedDecisions.length > 0) {
     merged.reviewDecisions = combinedDecisions;
   }
-  if (incoming.reviewState) {
+  if (merged.hasConflictingData) {
+    merged.reviewState = "NEEDS_REVERIFICATION";
+    merged.recordClassification = "REQUIRES_REVIEW";
+    merged.pipelineEligibility = "REQUIRES_REVIEW";
+  } else if (incoming.reviewState) {
     merged.reviewState = incoming.reviewState;
   } else if (existing.reviewState) {
     merged.reviewState = existing.reviewState;
@@ -848,10 +919,10 @@ export function deduplicateAndIngestBusinesses(
     defaultUserId?: string;
   }
 ): IngestionResult {
-  // Collapse any pre-existing duplicate records inside existingDatabase first
+  // Collapse any pre-existing duplicate records inside existingDatabase first (strictly excluding simulated records)
   const resultDatabase: Business[] = [];
   for (const existingItem of existingDatabase) {
-    if (!existingItem) continue;
+    if (!existingItem || isSimulatedBusinessRecord(existingItem)) continue;
     const preMatch = matchBusinessRecord(existingItem, resultDatabase);
     if (preMatch.matched && preMatch.matchedBusiness) {
       const idx = resultDatabase.findIndex(b => b.id === preMatch.matchedBusiness!.id);
@@ -869,6 +940,7 @@ export function deduplicateAndIngestBusinesses(
   const flaggedForReview: IngestionResult["flaggedForReview"] = [];
 
   for (const candidate of incomingCandidates) {
+    if (!candidate || isSimulatedBusinessRecord(candidate)) continue;
     // 1. Assign deterministic ID
     const identity = resolveDeterministicBusinessId(candidate);
     const deterministicCandidate: Business = {
@@ -909,10 +981,17 @@ export function deduplicateAndIngestBusinesses(
     const match = matchBusinessRecord(deterministicCandidate, resultDatabase);
 
     if (match.flagForReview) {
+      const reviewNote = match.reviewReason || "Ambiguous match flagged for review";
+      deterministicCandidate.recordClassification = "REQUIRES_REVIEW";
+      deterministicCandidate.pipelineEligibility = "REQUIRES_REVIEW";
+      deterministicCandidate.reviewState = "NEEDS_REVERIFICATION";
+      deterministicCandidate.hasConflictingData = true;
+      deterministicCandidate.conflicts = Array.from(new Set([...(deterministicCandidate.conflicts || []), reviewNote]));
+      deterministicCandidate.pendingReviewReasons = Array.from(new Set([...(deterministicCandidate.pendingReviewReasons || []), reviewNote]));
       flaggedForReview.push({
         candidate: deterministicCandidate,
         existingRecord: match.matchedBusiness,
-        reason: match.reviewReason || "Ambiguous match flagged for review"
+        reason: reviewNote
       });
     }
 

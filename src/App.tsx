@@ -1,8 +1,8 @@
 import { signOut } from "firebase/auth";
 import { auth, db, setDoc, getDoc, doc, serverTimestamp, handleFirestoreError, OperationType, authedFetch } from "./lib/firebase";
 import { collection, query, where, getDocs } from "firebase/firestore";
-import { useState, useEffect } from "react";
-import { Business, GeneratedSite, UserSession, SearchFilters, SalesStatus } from "./types";
+import { useState, useEffect, useRef } from "react";
+import { Business, GeneratedSite, UserSession, SearchFilters, SalesStatus, SearchOutcomeStatus, ProviderStatusInfo, SaveState, PersistenceSaveResult } from "./types";
 import { useAuth } from "./lib/AuthContext";
 import Auth from "./components/Auth";
 import Navbar from "./components/Navbar";
@@ -27,11 +27,12 @@ import ProspectPipeline from "./components/ProspectPipeline";
 import ProspectReviewQueue from "./components/ProspectReviewQueue";
 import MyWebsites from "./components/MyWebsites";
 import ThreeStepRevenueEngine from "./components/ThreeStepRevenueEngine";
-import { generateClientMockSite, resolveEffectiveCategory, getClientMockBusinesses } from "./lib/clientFallback";
+import { generateClientMockSite, resolveEffectiveCategory } from "./lib/clientFallback";
 import { generateSecurePreviewToken, sanitizePublicPreview } from "./lib/security";
 import { toCanonicalStage, canonicalToProspectStatus } from "./lib/prospectCrm";
 import { deduplicateAndIngestBusinesses, filterOutDeletedLeads, buildLeadTombstone, matchBusinessRecord, mergeBusinessRecords } from "./lib/businessIdentity";
 import { hasAnySocialProfile, mergeSocialProfiles } from "./lib/socialProfiles";
+import { isSimulatedBusinessRecord } from "./lib/businessTruth";
 import {
   fetchUserBusinesses,
   saveBusinessRecord,
@@ -45,6 +46,22 @@ import {
   getLocalBusinessCache,
   purgeDeletedLeadsFromOfflineSearchCache
 } from "./lib/businessPersistence";
+import {
+  getActiveSessionUid,
+  getSessionGeneration,
+  isSessionCurrent,
+  readScopedStorageJSON,
+  removeScopedStorageKey,
+  scrubGlobalUnscopedKeys,
+  setActiveSessionUid,
+  writeScopedStorageJSON
+} from "./lib/persistenceSync";
+import {
+  getCachedSiteById,
+  loadUserWebsiteProjects,
+  saveWebsiteProject,
+  setLocalUserSites
+} from "./lib/sitePersistence";
 import { applyWebsiteUpdate } from "./lib/websiteVersioning";
 import { sortBusinessesEmailFirst } from "./lib/searchNormalization";
 import { 
@@ -136,48 +153,46 @@ function buildClientSearchCacheKey(filters: SearchFilters): string {
   ].join('|');
 }
 
-function readOfflineSearchCache(filters: SearchFilters): { businesses: Business[]; source: string } | null {
+function readOfflineSearchCache(filters: SearchFilters, userId?: string | null): { businesses: Business[]; source: string } | null {
   try {
-    if (typeof localStorage === 'undefined') return null;
-    const raw = localStorage.getItem(OFFLINE_SEARCH_CACHE_KEY);
-    if (!raw) return null;
-    const entries = JSON.parse(raw);
+    const uid = userId ?? getActiveSessionUid();
+    if (!uid) return null;
+    const entries = readScopedStorageJSON<any[]>(OFFLINE_SEARCH_CACHE_KEY, uid);
     if (!Array.isArray(entries)) return null;
     const key = buildClientSearchCacheKey(filters);
     const match = entries.find((item: any) => item && item.key === key && Array.isArray(item.businesses) && item.businesses.length > 0);
     if (match) {
-      const tombstones = getDeletedLeadTombstones();
-      const filtered = deduplicateAndIngestBusinesses([], filterOutDeletedLeads(match.businesses, tombstones)).consolidated;
+      const tombstones = getDeletedLeadTombstones(uid);
+      const filtered = deduplicateAndIngestBusinesses([], filterOutDeletedLeads(match.businesses, tombstones), { defaultUserId: uid }).consolidated;
       if (filtered.length > 0) {
         return { businesses: filtered, source: `${match.source || 'Cached Search'} (Offline)` };
       }
     }
-  } catch (e) {
+  } catch {
     // Non-fatal
   }
   return null;
 }
 
-function writeOfflineSearchCache(filters: SearchFilters, businesses: Business[], source: string): void {
+function writeOfflineSearchCache(filters: SearchFilters, businesses: Business[], source: string, userId?: string | null): void {
   try {
-    if (typeof localStorage === 'undefined' || !Array.isArray(businesses) || businesses.length === 0) return;
+    const uid = userId ?? getActiveSessionUid();
+    if (!uid || !Array.isArray(businesses) || businesses.length === 0) return;
     const key = buildClientSearchCacheKey(filters);
-    const raw = localStorage.getItem(OFFLINE_SEARCH_CACHE_KEY);
-    const existing = raw ? JSON.parse(raw) : [];
+    const existing = readScopedStorageJSON<any[]>(OFFLINE_SEARCH_CACHE_KEY, uid);
     const list = Array.isArray(existing) ? existing.filter((item: any) => item && item.key !== key) : [];
     const next = [{ key, businesses, source, updatedAt: new Date().toISOString() }, ...list].slice(0, MAX_OFFLINE_SEARCH_CACHE);
-    localStorage.setItem(OFFLINE_SEARCH_CACHE_KEY, JSON.stringify(next));
-  } catch (e) {
+    writeScopedStorageJSON(OFFLINE_SEARCH_CACHE_KEY, next, uid);
+  } catch {
     // Non-fatal if storage quota is full
   }
 }
 
-export function loadSearchHistoryFromStorage(): SearchHistoryEntry[] {
+export function loadSearchHistoryFromStorage(userId?: string | null): SearchHistoryEntry[] {
   try {
-    if (typeof window === 'undefined') return [];
-    const raw = localStorage.getItem(SEARCH_HISTORY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
+    const uid = userId ?? getActiveSessionUid();
+    if (!uid) return [];
+    const parsed = readScopedStorageJSON<SearchHistoryEntry[]>(SEARCH_HISTORY_STORAGE_KEY, uid);
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((item: any) => 
@@ -195,13 +210,14 @@ export function loadSearchHistoryFromStorage(): SearchHistoryEntry[] {
   }
 }
 
-export async function saveSearchHistoryEntry(entry: Omit<SearchHistoryEntry, 'id' | 'timestamp'>, userId?: string) {
+export async function saveSearchHistoryEntry(entry: Omit<SearchHistoryEntry, 'id' | 'timestamp'>, userId?: string | null) {
   try {
-    if (typeof window === 'undefined') return;
+    const uid = userId ?? getActiveSessionUid();
+    if (!uid) return;
     if (entry.category?.toLowerCase().includes('demo') || entry.city?.toLowerCase().includes('demo')) {
       return;
     }
-    const current = loadSearchHistoryFromStorage();
+    const current = loadSearchHistoryFromStorage(uid);
     const newEntry: SearchHistoryEntry = {
       id: `hist_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       ...entry,
@@ -213,10 +229,10 @@ export async function saveSearchHistoryEntry(entry: Omit<SearchHistoryEntry, 'id
         (h.country || '').toLowerCase() === (newEntry.country || '').toLowerCase())
     );
     const updated = [newEntry, ...filtered].slice(0, MAX_SEARCH_HISTORY);
-    localStorage.setItem(SEARCH_HISTORY_STORAGE_KEY, JSON.stringify(updated));
+    writeScopedStorageJSON(SEARCH_HISTORY_STORAGE_KEY, updated, uid);
 
-    if (db && auth.currentUser && userId && !userId.startsWith("preview_")) {
-      await setDoc(doc(db, "users", userId, "searchHistory", newEntry.id), newEntry, { merge: true });
+    if (db && auth.currentUser && auth.currentUser.uid === uid && !uid.startsWith("preview_")) {
+      await setDoc(doc(db, "users", uid, "searchHistory", newEntry.id), { ...newEntry, ownerId: uid, userId: uid }, { merge: true });
     }
   } catch (err) {
     console.warn("Failed to save search history:", err);
@@ -401,49 +417,23 @@ export default function App() {
       
       const fetchPreview = async () => {
         try {
-          // Check exact localStorage fallback first
-          try {
-            const cached = localStorage.getItem(`site_${siteId}`);
-            if (cached) {
-              setPublicPreviewSite(JSON.parse(cached));
+          // Check active user's own UID-scoped site cache first (never scan cross-account storage)
+          const activeUid = getActiveSessionUid();
+          if (activeUid) {
+            const ownedSite = getCachedSiteById(siteId, activeUid);
+            if (ownedSite) {
+              setPublicPreviewSite(ownedSite);
               setPublicPreviewLoading(false);
               return;
             }
-          } catch (e) {
-            console.error("LocalStorage fallback read error:", e);
           }
 
-          // Deep scan all localStorage site_* entries for matching id or previewToken
-          try {
-            for (let i = 0; i < localStorage.length; i++) {
-              const k = localStorage.key(i);
-              if (k && k.startsWith("site_")) {
-                const item = localStorage.getItem(k);
-                if (item) {
-                  try {
-                    const parsed = JSON.parse(item);
-                    if (parsed && (parsed.id === siteId || parsed.previewToken === siteId)) {
-                      setPublicPreviewSite(parsed);
-                      setPublicPreviewLoading(false);
-                      return;
-                    }
-                  } catch (parseErr) {}
-                }
-              }
-            }
-          } catch (deepErr) {
-            console.error("Deep localStorage scan error:", deepErr);
-          }
-
-          // Fetch from Firestore publicPreviews collection
+          // Fetch sanitized public snapshot from Firestore publicPreviews collection
           const docRef = doc(db, "publicPreviews", siteId);
           const docSnap = await getDoc(docRef);
           if (docSnap.exists()) {
             const data = docSnap.data() as GeneratedSite;
             setPublicPreviewSite(data);
-            try {
-              localStorage.setItem(`site_${siteId}`, JSON.stringify(data));
-            } catch (e) {}
           } else {
             // Fallback to server API endpoint
             const apiRes = await fetch(`/api/preview/${siteId}`);
@@ -451,9 +441,6 @@ export default function App() {
               const apiJson = await apiRes.json();
               if (apiJson.success && apiJson.site) {
                 setPublicPreviewSite(apiJson.site as GeneratedSite);
-                try {
-                  localStorage.setItem(`site_${siteId}`, JSON.stringify(apiJson.site));
-                } catch (e) {}
               } else {
                 setPublicPreviewError("The requested website draft presentation could not be found or has expired.");
               }
@@ -463,14 +450,6 @@ export default function App() {
           }
         } catch (err: any) {
           console.error("Error loading presentation preview site:", err);
-          try {
-            const cached = localStorage.getItem(`site_${siteId}`);
-            if (cached) {
-              setPublicPreviewSite(JSON.parse(cached));
-              setPublicPreviewLoading(false);
-              return;
-            }
-          } catch (e) {}
           setPublicPreviewError("Unable to securely connect to presentation portal. Please refresh.");
         } finally {
           setPublicPreviewLoading(false);
@@ -487,59 +466,28 @@ export default function App() {
    const [showOnboarding, setShowOnboarding] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
   const [apiNotice, setApiNotice] = useState<string | null>(null);
+  const [searchOutcome, setSearchOutcome] = useState<SearchOutcomeStatus | undefined>(undefined);
+  const [providerStatuses, setProviderStatuses] = useState<ProviderStatusInfo[]>([]);
 
-  // Core business & design states
+  // Core business & design states (always strictly isolated by session?.uid)
   const [businesses, setBusinesses] = useState<Business[]>([]);
   const [selectedBusiness, setSelectedBusiness] = useState<Business | null>(null);
   const [generatedSite, setGeneratedSite] = useState<GeneratedSite | null>(null);
-  const [userSites, setUserSites] = useState<GeneratedSite[]>(() => {
-    try {
-      const cached = localStorage.getItem("sitescout_user_sites");
-      if (!cached) return [];
-      const parsed: GeneratedSite[] = JSON.parse(cached);
-      const deletedSiteIds = getDeletedSiteIds();
-      return Array.isArray(parsed) ? parsed.filter(s => s && !deletedSiteIds.has(s.id)) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [userSites, setUserSites] = useState<GeneratedSite[]>([]);
+  const [siteSaveState, setSiteSaveState] = useState<SaveState>("SAVED");
+  const [siteLastSavedAt, setSiteLastSavedAt] = useState<string | undefined>(undefined);
+  const [siteSaveError, setSiteSaveError] = useState<string | null>(null);
   const [firestorePermissionNotice, setFirestorePermissionNotice] = useState<boolean>(false);
   const [showRulesModal, setShowRulesModal] = useState<boolean>(false);
   const [copiedRules, setCopiedRules] = useState<boolean>(false);
 
-  // Persistent Search History State (Last 5 successful live queries)
-  const [searchHistory, setSearchHistory] = useState<SearchHistoryEntry[]>(() => loadSearchHistoryFromStorage());
+  // Persistent Search History State (Last 5 successful live queries for active UID)
+  const [searchHistory, setSearchHistory] = useState<SearchHistoryEntry[]>([]);
   const [showHistorySidebar, setShowHistorySidebar] = useState<boolean>(true);
 
   useEffect(() => {
-    if (session && session.uid && db && auth.currentUser && !session.uid.startsWith("preview_")) {
-      (async () => {
-        try {
-          const snap = await getDocs(collection(db, "users", session.uid, "searchHistory"));
-          const remoteHistory: SearchHistoryEntry[] = [];
-          snap.forEach(docSnap => {
-            const data = docSnap.data() as SearchHistoryEntry;
-            if (data && data.category) remoteHistory.push(data);
-          });
-          if (remoteHistory.length > 0) {
-            const local = loadSearchHistoryFromStorage();
-            const mergedMap = new Map<string, SearchHistoryEntry>();
-            [...local, ...remoteHistory].forEach(item => {
-              const key = `${item.category}_${item.city}_${item.country || ''}`.toLowerCase();
-              if (!mergedMap.has(key) || new Date(item.timestamp).getTime() > new Date(mergedMap.get(key)!.timestamp).getTime()) {
-                mergedMap.set(key, item);
-              }
-            });
-            const sorted = Array.from(mergedMap.values()).sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()).slice(0, MAX_SEARCH_HISTORY);
-            setSearchHistory(sorted);
-            localStorage.setItem(SEARCH_HISTORY_STORAGE_KEY, JSON.stringify(sorted));
-          }
-        } catch (err) {
-          console.warn("[SearchHistory] Failed to sync from Firestore:", err);
-        }
-      })();
-    }
-  }, [session?.uid]);
+    scrubGlobalUnscopedKeys();
+  }, []);
 
   // Quick 1-click re-execution of past search queries
   const handleReRunSearch = (entry: SearchHistoryEntry) => {
@@ -558,111 +506,119 @@ export default function App() {
 
   const handleClearSearchHistory = () => {
     try {
-      localStorage.removeItem(SEARCH_HISTORY_STORAGE_KEY);
+      if (session?.uid) {
+        removeScopedStorageKey(SEARCH_HISTORY_STORAGE_KEY, session.uid);
+      }
       setSearchHistory([]);
     } catch (err) {
       console.warn("Failed to clear search history:", err);
     }
   };
 
-  // Load user's saved sites from Firestore
+  // Strict account isolation & session-generation guarded data loading on sign-in / switch / sign-out
   useEffect(() => {
-    if (session) {
-      // If user is running in preview mode or Firebase Auth is not yet signed in
-      if (!auth.currentUser || session.uid.startsWith("preview_")) {
+    const uid = session?.uid || null;
+    setActiveSessionUid(uid);
+    const opGen = getSessionGeneration();
+
+    // Immediately clear prior account UI state on sign-out or account change
+    setBusinesses([]);
+    setSelectedBusiness(null);
+    setGeneratedSite(null);
+    setUserSites([]);
+    setSearchHistory([]);
+    setSiteSaveState("SAVED");
+    setSiteLastSavedAt(undefined);
+    setSiteSaveError(null);
+    setFirestorePermissionNotice(false);
+
+    if (!uid) {
+      return;
+    }
+
+    // Load UID-scoped search history & sync remote search history
+    setSearchHistory(loadSearchHistoryFromStorage(uid));
+    if (db && auth.currentUser && auth.currentUser.uid === uid && !uid.startsWith("preview_")) {
+      (async () => {
         try {
-          const cached = localStorage.getItem("sitescout_user_sites");
-          const deletedSiteIds = getDeletedSiteIds();
-          if (cached) {
-            const parsed: GeneratedSite[] = JSON.parse(cached);
-            const filtered = Array.isArray(parsed) ? parsed.filter(s => s && !deletedSiteIds.has(s.id)) : [];
-            setUserSites(filtered);
-            if (!generatedSite && filtered.length > 0) {
-              setGeneratedSite(filtered[0]);
-            }
+          const snap = await getDocs(collection(db, "users", uid, "searchHistory"));
+          if (!isSessionCurrent(uid, opGen)) return;
+          const remoteHistory: SearchHistoryEntry[] = [];
+          snap.forEach(docSnap => {
+            const data = docSnap.data() as SearchHistoryEntry;
+            if (data && data.category) remoteHistory.push(data);
+          });
+          if (remoteHistory.length > 0 && isSessionCurrent(uid, opGen)) {
+            const local = loadSearchHistoryFromStorage(uid);
+            const mergedMap = new Map<string, SearchHistoryEntry>();
+            [...local, ...remoteHistory].forEach(item => {
+              const key = `${item.category}_${item.city}_${item.country || ''}`.toLowerCase();
+              if (!mergedMap.has(key) || new Date(item.timestamp).getTime() > new Date(mergedMap.get(key)!.timestamp).getTime()) {
+                mergedMap.set(key, item);
+              }
+            });
+            const sorted = Array.from(mergedMap.values()).sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()).slice(0, MAX_SEARCH_HISTORY);
+            if (!isSessionCurrent(uid, opGen)) return;
+            setSearchHistory(sorted);
+            writeScopedStorageJSON(SEARCH_HISTORY_STORAGE_KEY, sorted, uid);
           }
-        } catch (cacheErr) {
-          console.warn("Fallback cache error:", cacheErr);
+        } catch (err) {
+          console.warn("[SearchHistory] Failed to sync from Firestore:", err);
+        }
+      })();
+    }
+
+    // Load UID-scoped & Firestore-confirmed sites
+    const loadSitesForSession = async () => {
+      try {
+        await fetchDeletedSiteIds(uid);
+        if (!isSessionCurrent(uid, opGen)) return;
+        const sitesList = await loadUserWebsiteProjects(uid);
+        if (!isSessionCurrent(uid, opGen)) return;
+        setUserSites(sitesList);
+        if (sitesList.length > 0) {
+          setGeneratedSite(prev => prev || sitesList[0]);
         }
         setFirestorePermissionNotice(false);
-        return;
-      }
-
-      const fetchUserSites = async () => {
-        try {
-          const deletedSiteIds = await fetchDeletedSiteIds(session.uid);
-          const q = query(collection(db, "sites"), where("userId", "==", session.uid));
-          const querySnapshot = await getDocs(q);
-          const sitesList: GeneratedSite[] = [];
-          querySnapshot.forEach((docSnap) => {
-            const siteData = docSnap.data() as GeneratedSite;
-            if (siteData && !deletedSiteIds.has(siteData.id)) {
-              sitesList.push(siteData);
-            }
-          });
-          setUserSites(sitesList);
-          try {
-            localStorage.setItem("sitescout_user_sites", JSON.stringify(sitesList));
-          } catch (e) {}
-          if (!generatedSite && sitesList.length > 0) {
-            setGeneratedSite(sitesList[0]);
-          }
-          setFirestorePermissionNotice(false);
-        } catch (e: any) {
-          handleFirestoreError(e, OperationType.GET, "sites");
-          console.error("Error fetching user sites:", e);
-          if (e?.message?.includes("Missing or insufficient permissions") || e?.code === "permission-denied") {
-            setFirestorePermissionNotice(true);
-          }
-          // Seamless fallback to local storage cache so user never loses their sites
-          try {
-            const cached = localStorage.getItem("sitescout_user_sites");
-            const deletedSiteIds = getDeletedSiteIds();
-            if (cached) {
-              const parsed: GeneratedSite[] = JSON.parse(cached);
-              const filtered = Array.isArray(parsed) ? parsed.filter(s => s && !deletedSiteIds.has(s.id)) : [];
-              if (filtered.length > 0) {
-                setUserSites(filtered);
-                if (!generatedSite) {
-                  setGeneratedSite(filtered[0]);
-                }
-              }
-            }
-          } catch (cacheErr) {
-            console.error("Fallback cache error:", cacheErr);
-          }
+      } catch (e: any) {
+        if (!isSessionCurrent(uid, opGen)) return;
+        handleFirestoreError(e, OperationType.GET, "sites");
+        console.error("Error fetching user sites:", e);
+        if (e?.message?.includes("Missing or insufficient permissions") || e?.code === "permission-denied") {
+          setFirestorePermissionNotice(true);
         }
-      };
-      fetchUserSites();
+      }
+    };
+    loadSitesForSession();
 
-      // Load user's saved businesses from canonical persistence layer (canonically deduplicated + tombstone filtered)
-      const loadUserBusinesses = async () => {
-        try {
-          const [bizList, tombstones] = await Promise.all([
-            fetchUserBusinesses(session.uid),
-            fetchDeletedLeadTombstones(session.uid)
-          ]);
-          const realList = filterOutDeletedLeads(
-            (bizList || []).filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
+    // Load user's saved businesses from canonical persistence layer
+    const loadUserBusinesses = async () => {
+      try {
+        const [bizList, tombstones] = await Promise.all([
+          fetchUserBusinesses(uid),
+          fetchDeletedLeadTombstones(uid)
+        ]);
+        if (!isSessionCurrent(uid, opGen)) return;
+        const realList = filterOutDeletedLeads(
+          (bizList || []).filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
+          tombstones
+        );
+        if (tombstones.length > 0) {
+          purgeDeletedLeadsFromOfflineSearchCache(tombstones, uid);
+        }
+        setBusinesses(prev => {
+          const cleanPrev = filterOutDeletedLeads(
+            (prev || []).filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
             tombstones
           );
-          if (tombstones.length > 0) {
-            purgeDeletedLeadsFromOfflineSearchCache(tombstones);
-          }
-          setBusinesses(prev => {
-            const cleanPrev = filterOutDeletedLeads(
-              (prev || []).filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
-              tombstones
-            );
-            const combined = deduplicateAndIngestBusinesses(realList, cleanPrev, { defaultUserId: session.uid }).consolidated;
-            return sortBusinessesEmailFirst(filterOutDeletedLeads(combined, tombstones));
-          });
-        } catch (err) {
-          console.error("Error loading user businesses:", err);
-        }
-      };
-      loadUserBusinesses();
-    }
+          const combined = deduplicateAndIngestBusinesses(realList, cleanPrev, { defaultUserId: uid }).consolidated;
+          return sortBusinessesEmailFirst(filterOutDeletedLeads(combined, tombstones));
+        });
+      } catch (err) {
+        console.error("Error loading user businesses:", err);
+      }
+    };
+    loadUserBusinesses();
   }, [session?.uid]);
 
   // Stats monitoring
@@ -675,11 +631,13 @@ export default function App() {
 
   // Calculate stats dynamically from actual live data
   useEffect(() => {
-    const foundCount = businesses.length;
-    const generatedCount = userSites.length;
-    const proposalsCount = userSites.filter(s => s.proposal).length;
-    const wonCount = businesses.filter(b => toCanonicalStage(b.salesStage || b.prospectStatus) === "WON").length + 
-      userSites.filter(s => toCanonicalStage(s.salesStage || s.salesStatus) === "WON").length;
+    const genuineBusinesses = businesses.filter(b => !isSimulatedBusinessRecord(b));
+    const genuineSites = userSites.filter(s => !isSimulatedBusinessRecord(s as any));
+    const foundCount = genuineBusinesses.length;
+    const generatedCount = genuineSites.length;
+    const proposalsCount = genuineSites.filter(s => s.proposal).length;
+    const wonCount = genuineBusinesses.filter(b => toCanonicalStage(b.salesStage || b.prospectStatus) === "WON").length + 
+      genuineSites.filter(s => toCanonicalStage(s.salesStage || s.salesStatus) === "WON").length;
 
     setStats({
       found: foundCount,
@@ -690,22 +648,30 @@ export default function App() {
   }, [userSites, businesses]);
 
   const handleUpdateProspect = async (updated: Business) => {
-    // 1. Save through canonical persistence service
+    // 1. Save through canonical persistence service with explicit cloud confirmation
     const saveResult = await saveBusinessRecord(updated, session?.uid);
     const persisted = saveResult.business;
+
+    if (!saveResult.success) {
+      setApiNotice(saveResult.error || `Failed to save changes for "${updated.name}". Your local edit is retained.`);
+    } else if (saveResult.queuedForSync) {
+      setApiNotice(`Saved "${updated.name}" locally — pending cloud synchronization.`);
+    }
 
     setBusinesses(prev => prev.map(b => b.id === persisted.id || b.id === updated.id ? persisted : b));
     if (selectedBusiness?.id === updated.id || selectedBusiness?.id === persisted.id) {
       setSelectedBusiness(persisted);
     }
 
-    if (session && !persisted.isDemo && db && auth.currentUser && !session.uid.startsWith("preview_")) {
+    if (session && !persisted.isDemo && db && auth.currentUser && auth.currentUser.uid === session.uid && !session.uid.startsWith("preview_")) {
       try {
         // Record activity in subcollection: /businesses/{businessId}/activities/{activityId}
         const actId = `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         await setDoc(doc(db, "businesses", persisted.id, "activities", actId), {
           id: actId,
           businessId: persisted.id,
+          ownerId: session.uid,
+          userId: session.uid,
           type: persisted.prospectStatus === "Won" 
             ? "deal_won" 
             : (persisted.prospectStatus === "Proposal" 
@@ -812,7 +778,7 @@ export default function App() {
     nextFollowUp.setDate(nextFollowUp.getDate() + 2);
     const nextFollowUpDate = nextFollowUp.toISOString().split("T")[0];
 
-    // 1. Local & authenticated Firestore outreach log (/users/{uid}/outreachDispatches/{dispatchId})
+    // 1. UID-scoped local & authenticated Firestore outreach log (/users/{uid}/outreachDispatches/{dispatchId})
     const logEntry = {
       ...dispatch,
       dispatchId,
@@ -820,24 +786,19 @@ export default function App() {
       actorUid: session?.uid || null
     };
     try {
-      const key = "sitescout_outreach_dispatches";
-      const existingRaw = localStorage.getItem(key);
-      const existing = existingRaw ? JSON.parse(existingRaw) : [];
-      localStorage.setItem(key, JSON.stringify([logEntry, ...(Array.isArray(existing) ? existing : [])].slice(0, 100)));
-      console.log("[App] Outreach dispatch saved to localStorage successfully.");
+      if (session?.uid) {
+        const key = "sitescout_outreach_dispatches";
+        const existing = readScopedStorageJSON<any[]>(key, session.uid);
+        writeScopedStorageJSON(key, [logEntry, ...(Array.isArray(existing) ? existing : [])].slice(0, 100), session.uid);
+      }
     } catch (e) {
-      console.error("[App] Failed to save outreach dispatch to localStorage:", e);
+      console.error("[App] Failed to save outreach dispatch to UID-scoped cache:", e);
     }
 
-    if (session && db && auth.currentUser && !session.uid.startsWith("preview_")) {
-      console.log("[App] Writing outreach dispatch to Firestore for user:", session.uid);
-      setDoc(doc(db, "users", session.uid, "outreachDispatches", dispatchId), logEntry, { merge: true }).then(() => {
-        console.log("[App] Outreach dispatch written to Firestore successfully.");
-      }).catch(err => {
+    if (session && db && auth.currentUser && auth.currentUser.uid === session.uid && !session.uid.startsWith("preview_")) {
+      setDoc(doc(db, "users", session.uid, "outreachDispatches", dispatchId), logEntry, { merge: true }).catch(err => {
         console.warn("[OutreachDispatch] Firestore log notice:", err);
       });
-    } else {
-      console.log("[App] Skipped Firestore write for outreach dispatch (preview mode or unauthenticated user).");
     }
 
     // 2. Sync matching site status & contact details
@@ -1070,8 +1031,10 @@ export default function App() {
     }
   }, [darkMode]);
 
-  // API Search execution with multi-endpoint routing, offline cache, and resilient directory fallback
+  // API Search execution with multi-endpoint routing, UID-scoped cache, session generation guard, and honest empty/error states
   const triggerSearch = async (filters: SearchFilters, isInitial = false) => {
+    const startUid = session?.uid || null;
+    const startGen = getSessionGeneration();
     if (!isInitial) setLoading(true);
     let resolvedBizs: Business[] = [];
     let searchSource = "Live Search Grounding";
@@ -1079,6 +1042,8 @@ export default function App() {
 
     try {
       let data: any = null;
+      let primaryErrorData: any = null;
+      let primaryHttpStatus = 0;
 
       let primaryBlockedByAuthOrQuota = false;
 
@@ -1090,21 +1055,24 @@ export default function App() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(filters)
           });
+          primaryHttpStatus = response.status;
 
           const contentType = response.headers.get("content-type");
           if (contentType && contentType.includes("application/json")) {
             const parsed = await response.json();
             if (response.ok) {
               data = parsed;
-            } else if (
-              response.status === 429 ||
-              response.status === 401 ||
-              response.status === 403 ||
-              parsed?.errorCode === "RATE_LIMITED" ||
-              parsed?.errorCode === "AUTHENTICATION_ERROR"
-            ) {
-              primaryBlockedByAuthOrQuota = true;
-              console.log(`[TriggerSearch] Primary endpoint /api/search (${response.status}):`, parsed?.error || parsed?.errorCode);
+            } else {
+              primaryErrorData = parsed;
+              if (
+                response.status === 429 ||
+                response.status === 401 ||
+                response.status === 403 ||
+                parsed?.errorCode === "RATE_LIMITED" ||
+                parsed?.errorCode === "AUTHENTICATION_ERROR"
+              ) {
+                primaryBlockedByAuthOrQuota = true;
+              }
             }
           } else if (response.status === 429 || response.status === 401 || response.status === 403) {
             primaryBlockedByAuthOrQuota = true;
@@ -1113,7 +1081,7 @@ export default function App() {
           console.log("[TriggerSearch] Primary endpoint /api/search notice:", primaryErr);
         }
 
-        // 2. Secondary Attempt: /api/discover-prospects (bypasses potential Vercel rewrite collision, skipped on 429/401/403)
+        // 2. Secondary Attempt: /api/discover-prospects
         if (!primaryBlockedByAuthOrQuota && (!data || !Array.isArray(data.businesses) || data.businesses.length === 0)) {
           try {
             const secondaryResponse = await authedFetch("/api/discover-prospects", {
@@ -1126,7 +1094,7 @@ export default function App() {
               const contentType = secondaryResponse.headers.get("content-type");
               if (contentType && contentType.includes("application/json")) {
                 const secData = await secondaryResponse.json();
-                if (secData && Array.isArray(secData.businesses) && secData.businesses.length > 0) {
+                if (secData && (Array.isArray(secData.businesses) && secData.businesses.length > 0 || !data)) {
                   data = secData;
                 }
               }
@@ -1137,47 +1105,38 @@ export default function App() {
         }
       }
 
-      // 3. Fallback: Previously cached real search results -> Procedural client-side directory catalog
+      if (!isSessionCurrent(startUid, startGen)) return;
+
+      // 3. Genuine results & UID-scoped offline cache (NEVER fabricate synthetic businesses)
       if (data && Array.isArray(data.businesses) && data.businesses.length > 0) {
-        resolvedBizs = data.businesses.filter((b: any) => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-"));
+        resolvedBizs = data.businesses.filter((b: any) => !isSimulatedBusinessRecord(b));
         if (data.source) searchSource = data.source;
         if (resolvedBizs.length > 0) {
-          writeOfflineSearchCache(filters, resolvedBizs, searchSource);
+          writeOfflineSearchCache(filters, resolvedBizs, searchSource, startUid);
         }
       }
 
       if (resolvedBizs.length === 0) {
-        const cachedSearch = readOfflineSearchCache(filters);
-        if (cachedSearch) {
-          resolvedBizs = cachedSearch.businesses;
-          searchSource = cachedSearch.source;
+        const cachedSearch = readOfflineSearchCache(filters, startUid);
+        if (cachedSearch && Array.isArray(cachedSearch.businesses)) {
+          resolvedBizs = cachedSearch.businesses.filter((b: any) => !isSimulatedBusinessRecord(b));
+          if (resolvedBizs.length > 0) {
+            searchSource = cachedSearch.source;
+          }
         }
-      }
-
-      if (resolvedBizs.length === 0) {
-        console.log("[TriggerSearch] Utilizing verified location directory catalog fallback.");
-        resolvedBizs = getClientMockBusinesses(
-          filters.city || "Mbabane",
-          filters.category || "Construction",
-          filters.country || "Eswatini",
-          filters.keywords || "",
-          filters.page || 1
-        );
-        searchSource = isOffline
-          ? "Offline Business Directory Catalog"
-          : "National Business Directory Catalog Index";
       }
 
       const pageNum = filters.page || 1;
       const isAppend = pageNum > 1;
-      const tombstones = await fetchDeletedLeadTombstones(session?.uid);
-      const savedCache = getLocalBusinessCache();
+      const tombstones = await fetchDeletedLeadTombstones(startUid || undefined);
+      if (!isSessionCurrent(startUid, startGen)) return;
+      const savedCache = getLocalBusinessCache(startUid || undefined);
 
       // Suppress previously deleted leads, collapse cross-source duplicates, and preserve existing CRM fields
       const dedupedFresh = deduplicateAndIngestBusinesses(
         [],
-        filterOutDeletedLeads(resolvedBizs, tombstones),
-        { defaultUserId: session?.uid }
+        filterOutDeletedLeads(resolvedBizs.filter(b => !isSimulatedBusinessRecord(b)), tombstones),
+        { defaultUserId: startUid || undefined }
       ).consolidated.map(candidate => {
         const savedMatch = matchBusinessRecord(candidate, savedCache);
         if (savedMatch.matched && savedMatch.matchedBusiness) {
@@ -1188,89 +1147,121 @@ export default function App() {
 
       resolvedBizs = sortBusinessesEmailFirst(dedupedFresh);
 
-      // Ingest and persist non-deleted results through canonical persistence service in background
-      if (resolvedBizs.length > 0) {
-        ingestAndPersistBusinesses(resolvedBizs, session?.uid).catch(err => {
+      if (resolvedBizs.length > 0 && startUid) {
+        ingestAndPersistBusinesses(resolvedBizs, startUid).catch(err => {
           console.log("[Ingestion] Background persistence notice:", err);
         });
       }
 
-      // Update the active search directory view canonically (zero duplicates, zero deleted leads)
+      if (!isSessionCurrent(startUid, startGen)) return;
+
       if (isAppend) {
         setBusinesses(prev => {
           const cleanPrev = filterOutDeletedLeads<Business>(
-            prev.filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
+            prev.filter(b => !isSimulatedBusinessRecord(b)),
             tombstones
           );
-          const merged = deduplicateAndIngestBusinesses(cleanPrev, resolvedBizs, { defaultUserId: session?.uid }).consolidated;
+          const merged = deduplicateAndIngestBusinesses(cleanPrev, resolvedBizs, { defaultUserId: startUid || undefined }).consolidated;
           return sortBusinessesEmailFirst(filterOutDeletedLeads<Business>(merged, tombstones));
         });
       } else {
         setBusinesses(resolvedBizs);
       }
-      
+
+      const activeStatuses: ProviderStatusInfo[] = Array.isArray(data?.providerStatuses)
+        ? data.providerStatuses
+        : Array.isArray(primaryErrorData?.providerStatuses)
+        ? primaryErrorData.providerStatuses
+        : [];
+      setProviderStatuses(activeStatuses);
+
+      let resolvedOutcome: SearchOutcomeStatus;
+      if (resolvedBizs.length > 0) {
+        resolvedOutcome = "GENUINE_RESULTS";
+      } else if (data?.searchOutcome) {
+        resolvedOutcome = data.searchOutcome;
+      } else if (primaryErrorData?.searchOutcome) {
+        resolvedOutcome = primaryErrorData.searchOutcome;
+      } else if (isOffline) {
+        resolvedOutcome = "PROVIDER_UNAVAILABLE";
+      } else if (primaryBlockedByAuthOrQuota || primaryHttpStatus === 503 || primaryHttpStatus === 429) {
+        resolvedOutcome = "PROVIDER_UNAVAILABLE";
+      } else if (primaryHttpStatus >= 400) {
+        resolvedOutcome = "PROVIDER_ERROR";
+      } else {
+        resolvedOutcome = "NO_RESULTS";
+      }
+      setSearchOutcome(resolvedOutcome);
+
       if (data?.notice) {
         setApiNotice(data.notice);
+      } else if (primaryErrorData?.error) {
+        setApiNotice(primaryErrorData.error);
+      } else if (resolvedBizs.length === 0 && !isInitial) {
+        setApiNotice(
+          resolvedOutcome === "PROVIDER_UNAVAILABLE"
+            ? "Live business discovery providers are currently unavailable or offline. No synthetic businesses were created."
+            : resolvedOutcome === "PROVIDER_ERROR"
+            ? "Live business discovery returned a provider error. No synthetic businesses were created."
+            : `No authentic businesses matched "${filters.category || "All Categories"}" in ${filters.city || "this location"}.`
+        );
       } else {
         setApiNotice(null);
       }
 
-      if (!isInitial) {
-        setStats(prev => ({ ...prev, found: prev.found + (resolvedBizs.length || 0) }));
-        if (resolvedBizs.length > 0) {
-          saveSearchHistoryEntry({
-            category: filters.category || 'General Services',
-            city: filters.city || 'Mbabane',
-            country: filters.country || 'Eswatini',
-            keywords: filters.keywords,
-            resultCount: resolvedBizs.length,
-            source: searchSource
-          }, session?.uid);
-          setSearchHistory(loadSearchHistoryFromStorage());
-        }
+      if (!isInitial && resolvedBizs.length > 0 && startUid) {
+        saveSearchHistoryEntry({
+          category: filters.category || 'General Services',
+          city: filters.city || 'Mbabane',
+          country: filters.country || 'Eswatini',
+          keywords: filters.keywords,
+          resultCount: resolvedBizs.length,
+          source: searchSource
+        }, startUid);
+        setSearchHistory(loadSearchHistoryFromStorage(startUid));
       }
-    } catch (error) {
+    } catch (error: any) {
+      if (!isSessionCurrent(startUid, startGen)) return;
       console.log("Search API notice:", error);
-      const tombstones = getDeletedLeadTombstones();
-      const cachedSearch = readOfflineSearchCache(filters);
-      // Absolute safety guarantee: ensure directory catalog is always rendered without deleted or duplicate leads
-      const emergencyRaw =
-        cachedSearch?.businesses ||
-        getClientMockBusinesses(
-          filters.city || "Mbabane",
-          filters.category || "Construction",
-          filters.country || "Eswatini",
-          filters.keywords || "",
-          filters.page || 1
-        );
-      const emergencyBizs = sortBusinessesEmailFirst(
-        deduplicateAndIngestBusinesses(
-          [],
-          filterOutDeletedLeads(emergencyRaw, tombstones),
-          { defaultUserId: session?.uid }
-        ).consolidated
-      );
+      const tombstones = getDeletedLeadTombstones(startUid || undefined);
+      const cachedSearch = readOfflineSearchCache(filters, startUid);
+      const cachedRealRaw = (cachedSearch?.businesses || []).filter((b: any) => !isSimulatedBusinessRecord(b));
+      const recoveredBizs = cachedRealRaw.length > 0
+        ? sortBusinessesEmailFirst(
+            deduplicateAndIngestBusinesses(
+              [],
+              filterOutDeletedLeads(cachedRealRaw, tombstones),
+              { defaultUserId: startUid || undefined }
+            ).consolidated
+          )
+        : [];
       if (filters.page && filters.page > 1) {
         setBusinesses(prev => {
           const cleanPrev = filterOutDeletedLeads<Business>(
-            prev.filter(b => !b.isDemo && b.dataType !== "demo" && !b.id?.startsWith("demo-")),
+            prev.filter(b => !isSimulatedBusinessRecord(b)),
             tombstones
           );
-          const merged = deduplicateAndIngestBusinesses(cleanPrev, emergencyBizs, { defaultUserId: session?.uid }).consolidated;
+          const merged = deduplicateAndIngestBusinesses(cleanPrev, recoveredBizs, { defaultUserId: startUid || undefined }).consolidated;
           return sortBusinessesEmailFirst(filterOutDeletedLeads<Business>(merged, tombstones));
         });
       } else {
-        setBusinesses(emergencyBizs);
+        setBusinesses(recoveredBizs);
       }
-      setApiNotice(null);
+      setSearchOutcome(recoveredBizs.length > 0 ? "GENUINE_RESULTS" : "PROVIDER_ERROR");
+      setProviderStatuses([]);
+      setApiNotice(
+        recoveredBizs.length > 0
+          ? "Live search connection failed — showing previously verified cached real results."
+          : "Live business discovery failed and no synthetic fallback businesses were generated. Please check your connection and retry."
+      );
     } finally {
-      if (!isInitial) setLoading(false);
+      if (!isInitial && isSessionCurrent(startUid, startGen)) setLoading(false);
     }
   };
 
-  // Initial directory prospect population
+  // Initial directory prospect population (only once an authenticated session is active)
   useEffect(() => {
-    if (businesses.length === 0) {
+    if (session?.uid && businesses.length === 0) {
       triggerSearch({
         country: 'Eswatini',
         city: 'Mbabane',
@@ -1281,10 +1272,14 @@ export default function App() {
         directorySource: 'National Business Directory / Yellow Pages'
       }, true);
     }
-  }, []);
+  }, [session?.uid]);
 
   // Analyze a specific business profile
   const handleAnalyze = async (biz: Business) => {
+    if (isSimulatedBusinessRecord(biz)) {
+      setApiNotice("SIMULATED — NOT A REAL BUSINESS: Demo records cannot enter genuine opportunity analysis.");
+      return;
+    }
     setLoading(true);
     try {
       const response = await authedFetch("/api/analyze", {
@@ -1399,6 +1394,10 @@ export default function App() {
 
   // Direct 1-Click Build Website for 3-Step Engine
   const handleDirectBuildWebsite = async (biz: Business) => {
+    if (isSimulatedBusinessRecord(biz)) {
+      setApiNotice("SIMULATED — NOT A REAL BUSINESS: Demo records cannot generate production websites.");
+      return;
+    }
     setSelectedBusiness(biz);
     setLoading(true);
     try {
@@ -1772,9 +1771,6 @@ export default function App() {
                           clientApproved: false,
                           clientFeedback: updatedFeedbacks 
                         });
-                        try {
-                          localStorage.setItem(`site_${publicPreviewSite.id}`, JSON.stringify({ ...publicPreviewSite, clientFeedback: updatedFeedbacks }));
-                        } catch (e) {}
                       }
                       setFeedbackSuccess(true);
                     } else {
@@ -1867,9 +1863,6 @@ export default function App() {
                           ...data.approval
                         };
                         setPublicPreviewSite(updatedSite);
-                        try {
-                          localStorage.setItem(`site_${publicPreviewSite.id}`, JSON.stringify(updatedSite));
-                        } catch (e) {}
                       }
                       setApprovalSuccess(true);
                     } else {
@@ -1938,7 +1931,10 @@ export default function App() {
 
   // Completion from AI loader triggers actual server fetch
   const handleGeneratorCompletion = async () => {
-    if (!selectedBusiness) return;
+    if (!selectedBusiness || isSimulatedBusinessRecord(selectedBusiness)) {
+      setLoading(false);
+      return;
+    }
     try {
       const response = await authedFetch("/api/generate-site", {
         method: "POST",
@@ -1999,121 +1995,89 @@ export default function App() {
     }
   };
 
-  // Save changes to site draft with deterministic versioning & approval state tracking
-  const handleSaveDraft = async (rawUpdatedSite: GeneratedSite) => {
-    const updatedSite = generatedSite && generatedSite.id === rawUpdatedSite.id
-      ? applyWebsiteUpdate(generatedSite, rawUpdatedSite, session?.email || "USER")
+  // Save changes to site draft with deterministic versioning, UID-scoped draft recovery & confirmed cloud state
+  const handleSaveDraft = async (
+    rawUpdatedSite: GeneratedSite,
+    options?: { forceOverwrite?: boolean }
+  ): Promise<PersistenceSaveResult<GeneratedSite>> => {
+    const startUid = session?.uid || null;
+    const startGen = getSessionGeneration();
+    const baseSite = generatedSite && generatedSite.id === rawUpdatedSite.id ? generatedSite : null;
+    const versionedSite = baseSite
+      ? applyWebsiteUpdate(baseSite, rawUpdatedSite, session?.email || "USER")
       : rawUpdatedSite;
-    setGeneratedSite(updatedSite);
-    setUserSites(prev => {
-      const exists = prev.some(s => s.id === updatedSite.id);
-      const nextList = exists ? prev.map(s => s.id === updatedSite.id ? updatedSite : s) : [updatedSite, ...prev];
-      try {
-        localStorage.setItem("sitescout_user_sites", JSON.stringify(nextList));
-      } catch (e) {}
-      return nextList;
+
+    const previewToken = versionedSite.previewToken || generateSecurePreviewToken();
+    const siteWithMeta: GeneratedSite = {
+      ...versionedSite,
+      previewToken,
+      ownerId: versionedSite.ownerId || startUid || undefined,
+      userId: versionedSite.userId || startUid || undefined
+    };
+
+    setSiteSaveState("SAVING");
+    setSiteSaveError(null);
+    // Keep the user's current edits intact in editor state regardless of network result
+    setGeneratedSite(siteWithMeta);
+
+    const saveRes = await saveWebsiteProject(siteWithMeta, startUid, {
+      expectedVersion: baseSite?.version,
+      expectedUpdatedAt: baseSite?.updatedAt,
+      forceOverwrite: options?.forceOverwrite
     });
-    // Cache individual site in localStorage for robust preview routing fallback
-    try {
-      localStorage.setItem(`site_${updatedSite.id}`, JSON.stringify(updatedSite));
-    } catch (e) {
-      console.error("Error saving site to localStorage:", e);
+
+    if (!isSessionCurrent(startUid, startGen)) {
+      return saveRes;
     }
 
-    if (session) {
-      if (!auth.currentUser || session.uid.startsWith("preview_")) {
-        console.log("Draft saved locally in preview mode.");
-        setFirestorePermissionNotice(false);
-        return;
-      }
+    const savedSite = saveRes.data || siteWithMeta;
+    setSiteSaveState(saveRes.saveState);
+    if (saveRes.lastSavedAt) setSiteLastSavedAt(saveRes.lastSavedAt);
+    setSiteSaveError(saveRes.error || null);
 
-      try {
-        // Ensure a cryptographically secure previewToken exists
-        const previewToken = updatedSite.previewToken || generateSecurePreviewToken();
-        const siteToPersist: GeneratedSite = {
-          ...updatedSite,
-          previewToken
-        };
-
-        // Save private site document to /sites/{siteId}
-        await setDoc(doc(db, "sites", siteToPersist.id), {
-          ...siteToPersist,
-          userId: session.uid,
-          ownerId: session.uid,
-          updatedAt: serverTimestamp()
-        }, { merge: true });
-
-        // Save sanitized public preview document to /publicPreviews/{previewToken} (no private CRM notes or internal flags)
-        const sanitizedPublic = {
-          ...sanitizePublicPreview(siteToPersist),
-          userId: session.uid,
-          ownerId: session.uid,
-          updatedAt: serverTimestamp()
-        };
-
-        await setDoc(doc(db, "publicPreviews", siteToPersist.id), sanitizedPublic, { merge: true });
-        if (siteToPersist.previewToken && siteToPersist.previewToken !== siteToPersist.id) {
-          await setDoc(doc(db, "publicPreviews", siteToPersist.previewToken), sanitizedPublic, { merge: true });
-        }
-
-        console.log("Draft and public preview successfully saved to Firestore!");
-        setFirestorePermissionNotice(false);
-      } catch (e: any) {
-        handleFirestoreError(e, OperationType.WRITE, `sites/${updatedSite.id}`);
-        console.error("Error saving draft to Firestore: ", e);
-        if (e?.message?.includes("Missing or insufficient permissions") || e?.code === "permission-denied") {
-          setFirestorePermissionNotice(true);
-        }
-      }
+    if (saveRes.error && (saveRes.error.includes("Missing or insufficient permissions") || saveRes.error.includes("permission-denied"))) {
+      setFirestorePermissionNotice(true);
+    } else if (saveRes.persistedToFirestore) {
+      setFirestorePermissionNotice(false);
     }
+
+    // Update live state only if save succeeded or was safely queued locally (do not wipe edits on conflict/error)
+    if (saveRes.data) {
+      setGeneratedSite(savedSite);
+      setUserSites(prev => {
+        const exists = prev.some(s => s.id === savedSite.id);
+        return exists ? prev.map(s => s.id === savedSite.id ? savedSite : s) : [savedSite, ...prev];
+      });
+    }
+
+    return saveRes;
   };
 
-  // Update website sales status tag or custom tags
+  // Update website sales status tag or custom tags through authoritative persistence
   const handleUpdateSiteStatus = async (siteId: string, status: SalesStatus, tags?: string[]) => {
-    setUserSites(prev => {
-      return prev.map(s => {
-        if (s.id === siteId) {
-          const updated: GeneratedSite = {
-            ...s,
-            salesStatus: status,
-            tags: tags !== undefined ? tags : (s.tags || [])
-          };
-          try {
-            localStorage.setItem(`site_${siteId}`, JSON.stringify(updated));
-          } catch (e) {
-            console.error("Error updating site in localStorage:", e);
-          }
-          if (session && auth.currentUser && !session.uid.startsWith("preview_")) {
-            setDoc(doc(db, "sites", siteId), {
-              salesStatus: status,
-              tags: tags !== undefined ? tags : (s.tags || []),
-              userId: session.uid,
-              ownerId: session.uid,
-              updatedAt: serverTimestamp()
-            }, { merge: true }).then(() => {
-              setFirestorePermissionNotice(false);
-            }).catch(err => {
-              handleFirestoreError(err, OperationType.UPDATE, `sites/${siteId}`);
-              console.error("Error updating site status in Firestore:", err);
-              if (err?.message?.includes("Missing or insufficient permissions") || err?.code === "permission-denied") {
-                setFirestorePermissionNotice(true);
-              }
-            });
-          }
-          if (generatedSite?.id === siteId) {
-            setGeneratedSite(updated);
-          }
-          return updated;
-        }
-        return s;
-      });
-    });
+    const target = userSites.find(s => s.id === siteId);
+    if (!target) return;
+    const updated: GeneratedSite = {
+      ...target,
+      salesStatus: status,
+      tags: tags !== undefined ? tags : (target.tags || [])
+    };
+    const res = await handleSaveDraft(updated, { forceOverwrite: true });
+    if (!res.success) {
+      setApiNotice(res.error || `Unable to update cloud status for "${target.businessName}". Local change queued.`);
+    }
   };
 
   // Transition to share preview mode
   const handlePublishSite = async (updatedSite: GeneratedSite) => {
-    await handleSaveDraft(updatedSite);
-    setGeneratedSite(updatedSite);
+    if (isSimulatedBusinessRecord(updatedSite as any) || (selectedBusiness && isSimulatedBusinessRecord(selectedBusiness))) {
+      setApiNotice("SIMULATED — NOT A REAL BUSINESS: Demo records cannot be published.");
+      return;
+    }
+    const saveRes = await handleSaveDraft(updatedSite);
+    if (saveRes.data) {
+      setGeneratedSite(saveRes.data);
+    }
     setStats(prev => ({ ...prev, proposals: prev.proposals + 1 }));
     setActiveTab("preview");
   };
@@ -2176,11 +2140,13 @@ export default function App() {
           
           {/* View: Dashboard Overview */}
           {activeTab === "dashboard" && (() => {
-            const prospectsFound = businesses.length;
-            const websitesCreated = userSites.length;
-            const previewsSent = userSites.filter(s => s.proposal?.status === 'sent' || toCanonicalStage(s.salesStage || s.salesStatus) === 'PREVIEW_SENT').length;
-            const interestedCount = businesses.filter(b => toCanonicalStage(b.salesStage || b.prospectStatus) === 'ENGAGED').length + userSites.filter(s => toCanonicalStage(s.salesStage || s.salesStatus) === 'ENGAGED').length;
-            const wonCount = businesses.filter(b => toCanonicalStage(b.salesStage || b.prospectStatus) === 'WON').length + userSites.filter(s => toCanonicalStage(s.salesStage || s.salesStatus) === 'WON').length;
+            const genuineBusinesses = businesses.filter(b => !isSimulatedBusinessRecord(b));
+            const genuineSites = userSites.filter(s => !isSimulatedBusinessRecord(s as any));
+            const prospectsFound = genuineBusinesses.length;
+            const websitesCreated = genuineSites.length;
+            const previewsSent = genuineSites.filter(s => s.proposal?.status === 'sent' || toCanonicalStage(s.salesStage || s.salesStatus) === 'PREVIEW_SENT').length;
+            const interestedCount = genuineBusinesses.filter(b => toCanonicalStage(b.salesStage || b.prospectStatus) === 'ENGAGED').length + genuineSites.filter(s => toCanonicalStage(s.salesStage || s.salesStatus) === 'ENGAGED').length;
+            const wonCount = genuineBusinesses.filter(b => toCanonicalStage(b.salesStage || b.prospectStatus) === 'WON').length + genuineSites.filter(s => toCanonicalStage(s.salesStage || s.salesStatus) === 'WON').length;
 
             return (
             <div className="space-y-8">
@@ -2607,6 +2573,9 @@ export default function App() {
             <BusinessFinder 
               businesses={businesses} 
               loading={loading} 
+              searchOutcome={searchOutcome}
+              providerStatuses={providerStatuses}
+              apiNotice={apiNotice}
               onSearch={(filters) => triggerSearch(filters, false)} 
               onAnalyze={handleAnalyze}
               onDeleteBusiness={handleDeleteProspect}
@@ -2650,6 +2619,9 @@ export default function App() {
               onBack={() => setActiveTab("analysis")}
               onSave={handleSaveDraft}
               onPublish={handlePublishSite}
+              saveState={siteSaveState}
+              lastSavedAt={siteLastSavedAt}
+              saveError={siteSaveError}
             />
           )}
 
@@ -2690,7 +2662,7 @@ export default function App() {
             <ProposalGenerator 
               site={generatedSite || placeholderSite}
               userEmail={session.email}
-              onSave={handleSaveDraft}
+              onSave={async (updatedSite) => { await handleSaveDraft(updatedSite); }}
               sitesList={(() => {
                 const list = [...userSites];
                 if (generatedSite && !list.some(s => s.id === generatedSite.id)) {
@@ -2716,7 +2688,7 @@ export default function App() {
             <ClientPortal 
               site={generatedSite}
               onBackToApp={() => setActiveTab("preview")}
-              onSave={handleSaveDraft}
+              onSave={async (updatedSite) => { await handleSaveDraft(updatedSite); }}
             />
           )}
 
@@ -2813,10 +2785,12 @@ service cloud.firestore {
     function isSignedIn() { return request.auth != null; }
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == 'siphom.yati@gmail.com' ||
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('superAdmin', false) == true ||
+        request.auth.token.get('role', '') in ['admin', 'Admin', 'ADMIN', 'SUPER_ADMIN'] ||
         (
           exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') in ['admin', 'Admin']
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') in ['admin', 'Admin', 'ADMIN', 'SUPER_ADMIN']
         )
       );
     }
@@ -2827,7 +2801,9 @@ service cloud.firestore {
       );
     }
     match /users/{userId} {
-      allow read, create, update: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow create: if isSignedIn() && request.auth.uid == userId && (!('role' in request.resource.data) || request.resource.data.role in ['user', 'User']);
+      allow update: if isSignedIn() && (isAdmin() || (request.auth.uid == userId && (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'user'))));
       allow delete: if isAdmin();
       match /{allSubcollections=**} {
         allow read, write: if isSignedIn() && (request.auth.uid == userId || isAdmin());
@@ -2841,8 +2817,8 @@ service cloud.firestore {
     match /publicPreviews/{previewToken} {
       allow get: if true;
       allow list: if isSignedIn() && (isOwner(resource.data) || isAdmin());
-      allow create, update: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || !('userId' in request.resource.data) || isAdmin());
-      allow delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());
+      allow create: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || isAdmin());
+      allow update, delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());
     }
     match /businesses/{businessId} {
       allow get, list: if isSignedIn() && (isOwner(resource.data) || isAdmin());
@@ -2873,7 +2849,7 @@ service cloud.firestore {
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => {
-                    const rulesText = `rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    function isSignedIn() { return request.auth != null; }\n    function isAdmin() {\n      return isSignedIn() && (\n        request.auth.token.email == 'siphom.yati@gmail.com' ||\n        (\n          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&\n          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') in ['admin', 'Admin']\n        )\n      );\n    }\n    function isOwner(data) {\n      return isSignedIn() && (\n        ('userId' in data && data.userId == request.auth.uid) ||\n        ('ownerId' in data && data.ownerId == request.auth.uid)\n      );\n    }\n    match /users/{userId} {\n      allow read, create, update: if isSignedIn() && (request.auth.uid == userId || isAdmin());\n      allow delete: if isAdmin();\n      match /{allSubcollections=**} {\n        allow read, write: if isSignedIn() && (request.auth.uid == userId || isAdmin());\n      }\n    }\n    match /sites/{siteId} {\n      allow get, list: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n      allow create: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || isAdmin());\n      allow update, delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n    }\n    match /publicPreviews/{previewToken} {\n      allow get: if true;\n      allow list: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n      allow create, update: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || !('userId' in request.resource.data) || isAdmin());\n      allow delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n    }\n    match /businesses/{businessId} {\n      allow get, list: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n      allow create: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || isAdmin());\n      allow update, delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n    }\n    match /proposals/{proposalId} {\n      allow get: if true;\n      allow list: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n      allow create: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || isAdmin());\n      allow update, delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n    }\n  }\n}`;
+                    const rulesText = `rules_version = '2';\nservice cloud.firestore {\n  match /databases/{database}/documents {\n    function isSignedIn() { return request.auth != null; }\n    function isAdmin() {\n      return isSignedIn() && (\n        request.auth.token.get('admin', false) == true ||\n        request.auth.token.get('superAdmin', false) == true ||\n        request.auth.token.get('role', '') in ['admin', 'Admin', 'ADMIN', 'SUPER_ADMIN'] ||\n        (\n          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&\n          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') in ['admin', 'Admin', 'ADMIN', 'SUPER_ADMIN']\n        )\n      );\n    }\n    function isOwner(data) {\n      return isSignedIn() && (\n        ('userId' in data && data.userId == request.auth.uid) ||\n        ('ownerId' in data && data.ownerId == request.auth.uid)\n      );\n    }\n    match /users/{userId} {\n      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());\n      allow create: if isSignedIn() && request.auth.uid == userId && (!('role' in request.resource.data) || request.resource.data.role in ['user', 'User']);\n      allow update: if isSignedIn() && (isAdmin() || (request.auth.uid == userId && (!('role' in request.resource.data) || request.resource.data.role == resource.data.get('role', 'user'))));\n      allow delete: if isAdmin();\n      match /{allSubcollections=**} {\n        allow read, write: if isSignedIn() && (request.auth.uid == userId || isAdmin());\n      }\n    }\n    match /sites/{siteId} {\n      allow get, list: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n      allow create: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || isAdmin());\n      allow update, delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n    }\n    match /publicPreviews/{previewToken} {\n      allow get: if true;\n      allow list: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n      allow create: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || isAdmin());\n      allow update, delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n    }\n    match /businesses/{businessId} {\n      allow get, list: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n      allow create: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || isAdmin());\n      allow update, delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n    }\n    match /proposals/{proposalId} {\n      allow get: if true;\n      allow list: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n      allow create: if isSignedIn() && (('userId' in request.resource.data && request.resource.data.userId == request.auth.uid) || ('ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid) || isAdmin());\n      allow update, delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());\n    }\n  }\n}`;
                     navigator.clipboard.writeText(rulesText);
                     setCopiedRules(true);
                     setTimeout(() => setCopiedRules(false), 2500);

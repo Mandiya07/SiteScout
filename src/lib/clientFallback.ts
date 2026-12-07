@@ -227,48 +227,30 @@ export function resolveEffectiveCategory(category: string = "Construction", keyw
   return category;
 }
 
-export function getClientMockBusinesses(city: string = "Mbabane", category: string = "Construction", country: string = "Eswatini", searchKeywords: string = "", page: number = 1): Business[] {
-  // 1. Check curated real directory with authentic 8-digit numbers and real registry references
-  const authenticMatches = getAuthenticDirectoryBusinesses(city, category, country, searchKeywords, page);
-  if (authenticMatches.length > 0) {
-    return authenticMatches;
-  }
-
-  // 2. Procedural directory fallback with authentic contact rules (NO fake emails, 8-digit format)
+export function createDemoSandboxBusinesses(
+  city: string = "Mbabane",
+  category: string = "Construction",
+  country: string = "Eswatini",
+  searchKeywords: string = "",
+  page: number = 1
+): Business[] {
   const generated = generateProceduralMockBusinesses(city, category, country, searchKeywords, page);
   const locationStr = [city, country].filter(Boolean).join(", ");
-  const countryConfig = detectCountryFromLocation(locationStr);
-  const countryCode = countryConfig.countryCode;
+  const nowIso = new Date().toISOString();
 
   return generated.map((b, idx) => {
-    // Only real corporate domains - no synthetic website generation
-    const rawWebUrl = undefined;
-    const isLiveWebsite = false;
-    const rating = Number((3.8 + ((idx * 37) % 12) / 10).toFixed(1));
-    const reviewsCount = 4 + ((idx * 17) % 25);
-    
-    let assignedSourceUrl = `https://www.yellowpages.com/search?search_terms=${encodeURIComponent(category)}&geo_location_terms=${encodeURIComponent(city)}`;
-    if (countryCode === "SZ") {
-      assignedSourceUrl = `https://yellowpages.co.sz/directory/${city.toLowerCase()}/${category.toLowerCase()}`;
-    } else if (countryCode === "ZA") {
-      assignedSourceUrl = `https://www.yellowpages.co.za/search/${category.toLowerCase()}/${city.toLowerCase()}`;
-    } else if (countryCode === "GB") {
-      assignedSourceUrl = `https://www.yell.com/ucs/UcsSearchAction.do?keywords=${encodeURIComponent(category)}&location=${encodeURIComponent(city)}`;
-    }
-
-    // ZERO-FABRICATION MANDATE: Procedural catalog entries do NOT synthesize phone numbers or emails.
-    // Verified authentic numbers come exclusively from live Google Search grounding or REAL_GLOBAL_DIRECTORY.
-    const formattedPhone = "Unlisted";
+    const id = `demo_${city.toLowerCase().replace(/[^a-z0-9]/g, "_")}_${b.name.toLowerCase().replace(/[^a-z0-9]/g, "_")}_${idx + 1}`;
 
     const presence: any = {
       hasWebsite: false,
       websiteStatus: "WEBSITE_NOT_DISCOVERED",
       websiteUrl: undefined,
-      hasEmail: false, // Never fabricate fake emails
+      isAudited: false,
+      hasEmail: false,
       facebookStatus: "none",
       instagramStatus: "none",
       googleProfileQuality: "fair",
-      reviewCountStatus: reviewsCount < 10 ? "few" : "average",
+      reviewCountStatus: "unlisted",
       photosStatus: "missing",
       descriptionQuality: "fair",
       openingHoursStatus: "missing",
@@ -278,80 +260,87 @@ export function getClientMockBusinesses(city: string = "Mbabane", category: stri
     const defs = computeDefaultDeficits(presence);
     presence.deficits = defs;
     const defCount = Object.values(defs).filter(Boolean).length;
-    const presenceScore = calculatePresenceScore(presence, rating, reviewsCount);
-    const opportunityScore = Math.min(95, Math.max(30, 100 - presenceScore + defCount * 4));
-
-    const id = `biz_${city.toLowerCase()}_${b.name.toLowerCase().replace(/[^a-z0-9]/g, "_")}`;
 
     const biz: Business = {
       id,
       name: b.name,
       category,
       address: b.addr,
-      phone: formattedPhone,
-      email: undefined, // Never fabricate emails - user will enter authentic contact when requested
+      phone: "Unlisted",
+      email: undefined,
       websiteUrl: undefined,
-      websiteStatus: presence.websiteStatus,
-      rating,
-      reviewsCount,
-      directorySource: "National Business Directory Index",
+      websiteStatus: "WEBSITE_NOT_DISCOVERED",
+      rating: 0,
+      reviewsCount: 0,
+      directorySource: "Demo Sandbox Generator (Simulated Data)",
       industryTag: category,
-      providerName: "Directory Catalog Index",
+      providerName: "Simulated Demo Sandbox",
       providerId: id,
-      sourceUrl: assignedSourceUrl,
-      retrievedAt: new Date().toISOString(),
-      evidenceList: [
-        {
-          id: `ev_${id}`,
-          sourceType: "BUSINESS_DIRECTORY",
-          url: assignedSourceUrl,
-          sourceTitle: `${b.name} - Directory Reference`,
-          retrievedAt: new Date().toISOString(),
-          supports: ["name", "address", ...(formattedPhone !== "Unlisted" ? ["phone"] : [])],
-          associationMethod: "EXACT_URL",
-          confidence: 0.85
-        }
-      ],
-      verificationState: formattedPhone !== "Unlisted" ? "CONTACT_READY" : "CANDIDATE",
+      sourceUrl: undefined,
+      retrievedAt: nowIso,
+      evidenceList: [],
+      verificationState: "DEMO",
       salesStage: "DISCOVERED",
-      isDemo: false,
-      dataType: "real",
-      pipelineBranch: isLiveWebsite ? "BRANCH_A_WEBSITE_AUDITED" : "BRANCH_B_CANDIDATE_VERIFIED",
-      pipelineStage: isLiveWebsite ? "CONFIRMED_REVAMP_PROSPECT" : "GENERATION_READY",
-      matchConfidence: "EXACT",
+      qualificationStatus: "DISQUALIFIED",
+      reviewState: "PENDING",
+      isDemo: true,
+      dataType: "demo",
+      recordClassification: "SIMULATED",
+      pipelineEligibility: "DEMO_ONLY",
+      demoLabel: "SIMULATED — NOT A REAL BUSINESS",
+      matchConfidence: "UNCERTAIN",
       categoryMatch: true,
       locationMatch: true,
-      relevanceScore: 92,
-      relevanceExplanation: `EXACT MATCH (92%): Category '${category}' matches search query. Location matches '${city}'.`,
-      missingFields: isLiveWebsite ? [] : ["website"],
+      relevanceScore: 0,
+      relevanceExplanation: "SIMULATED — NOT A REAL BUSINESS. Quarantined demo sandbox record excluded from genuine discovery and prospect pipelines.",
+      missingFields: ["phone", "email", "website", "evidence"],
       hasConflictingData: false,
       conflicts: [],
       presence,
       deficitCount: defCount,
-      presenceScore,
-      businessQualityScore: rating * 18,
-      digitalDeficitScore: defCount * 7,
-      websiteOpportunityScore: opportunityScore,
-      opportunityScore,
-      websiteNeedStatus: isLiveWebsite ? "NEEDS_MODERNIZATION" : "NEEDS_NEW_WEBSITE",
+      presenceScore: 0,
+      businessQualityScore: 0,
+      digitalDeficitScore: 0,
+      websiteOpportunityScore: 0,
+      opportunityScore: 0,
+      separatedScores: {
+        discoveryPotential: 0,
+        evidenceConfidence: 0,
+        websiteOpportunity: 0,
+        commercialQualification: 0
+      },
+      websiteNeedStatus: "UNCONFIRMED_NEED",
       assessmentStatus: "UNCHECKED",
-      opportunityConfidence: "MEDIUM",
+      opportunityConfidence: "UNCONFIRMED",
       prospectStatus: "New",
       evidence: {
-        checkedAt: new Date().toISOString(),
-        source: "National Business Directory & Yellow Pages Index",
-        httpStatus: isLiveWebsite ? "200 OK (Audited)" : "Directory Listing Only",
-        websiteVerified: isLiveWebsite,
-        verificationStatus: "directory_found",
-        sourceUrls: [assignedSourceUrl],
-        notes: `Listing verified in ${locationStr} commercial business index.`
+        checkedAt: nowIso,
+        source: "Simulated Demo Sandbox (Quarantined)",
+        httpStatus: "Simulated Record",
+        websiteVerified: false,
+        verificationStatus: "sample_demo",
+        sourceUrls: [],
+        notes: "SIMULATED — NOT A REAL BUSINESS. Demo sandbox item; excluded from CRM, outreach, proposals, onboarding, and billing."
       },
-      description: b.desc || `Professional ${category.toLowerCase()} services operating in ${locationStr}.`
+      description: b.desc || `Simulated ${category.toLowerCase()} sandbox template in ${locationStr}.`
     };
 
     biz.truthProfile = buildBusinessTruthProfile(biz);
     return biz;
   });
+}
+
+export function getClientMockBusinesses(
+  city: string = "Mbabane",
+  category: string = "Construction",
+  country: string = "Eswatini",
+  searchKeywords: string = "",
+  page: number = 1
+): Business[] {
+  // Micro-Phase 20A-1 Strict Policy:
+  // Procedural/mock generation is quarantined strictly as SIMULATED / DEMO_ONLY.
+  // Genuine live searches must NEVER fall back to procedural records.
+  return createDemoSandboxBusinesses(city, category, country, searchKeywords, page);
 }
 
 export function getIndustryDetails(category: string, city: string) {
@@ -635,7 +624,9 @@ export function generateClientMockSite(biz: Business): GeneratedSite {
     },
     truthProfile: buildBusinessTruthProfile(biz),
     presence: biz.presence || null,
-    deficits: biz.presence?.deficits || null
+    deficits: biz.presence?.deficits || null,
+    isDemo: biz.isDemo === true || biz.dataType === "demo" || biz.recordClassification === "SIMULATED",
+    dataType: (biz.isDemo === true || biz.dataType === "demo" || biz.recordClassification === "SIMULATED") ? "demo" : "real"
   };
 
   return normalizeWebsiteSchema(rawSite, biz, false);

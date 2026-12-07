@@ -994,7 +994,7 @@ export async function runFullQaSuite(): Promise<{ total: number; passed: number;
         url: "https://gov.sz/companies/apex",
         sourceId: "REG_SZ_10928",
         title: "Official Eswatini Registrar",
-        retrievedAt: "2026-09-01T10:00:00Z",
+        retrievedAt: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(),
         supports: ["name", "phone"],
         associationMethod: "SOURCE_ID",
         confidence: 0.98
@@ -1017,7 +1017,7 @@ export async function runFullQaSuite(): Promise<{ total: number; passed: number;
         sourceType: "GOOGLE_SEARCH",
         url: "https://directory.sz/cafe",
         title: "Cafe",
-        retrievedAt: "2026-09-01T10:00:00Z",
+        retrievedAt: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(),
         supports: ["name"], // Only supports name, NOT phone
         associationMethod: "ENTITY_MATCH",
         confidence: 0.50

@@ -3,7 +3,13 @@ import http from "http";
 import crypto from "crypto";
 import { safeFetchUrl } from "./server/ssrfGuard";
 import { generateStaticHtml, escapeHtml } from "./src/lib/htmlGenerator";
-import { buildBusinessTruthProfile, normalizeUrl, extractDomain } from "./src/lib/businessTruth";
+import {
+  buildBusinessTruthProfile,
+  normalizeUrl,
+  extractDomain,
+  isSimulatedBusinessRecord,
+  isExplicitlyUnreviewedForPipeline
+} from "./src/lib/businessTruth";
 import { resolveDeterministicBusinessId, deduplicateAndIngestBusinesses } from "./src/lib/businessIdentity";
 import {
   classifySocialUrl,
@@ -48,8 +54,7 @@ import {
   sanitizeTelemetryMetadata,
   checkTelemetryRateLimit
 } from "./src/lib/security";
-import { GeneratedSite, BillingEvent, CustomerSession, TaskAssignee } from "./src/types";
-import { generateProceduralMockBusinesses as generateMockBusinesses } from "./src/lib/clientFallback";
+import { GeneratedSite, BillingEvent, CustomerSession, TaskAssignee, SearchOutcomeStatus, ProviderStatusInfo } from "./src/types";
 import { 
   validateAndFormatPhone, 
   sanitizeAuthenticEmail, 
@@ -122,8 +127,12 @@ import {
   verifyBackupIntegrity,
   restoreBackupToIsolatedTarget,
   listCanonicalBackups,
-  getCanonicalBackup
+  getCanonicalBackup,
+  detectBackupConflicts,
+  restoreOwnerBackup,
+  sanitizeDataForBackup
 } from "./src/lib/backupRecovery";
+import { readAtomicJson, writeAtomicJson } from "./server/durableStore";
 import path from "path";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
@@ -137,6 +146,7 @@ import {
   isQuotaExceededError
 } from "./server/services/geminiService";
 import { auditLiveWebsite, determineWebsiteStatusFromAudit, AuditResult } from "./server/services/auditService";
+import { calculateStructuredOpportunityResult } from "./server/services/prospectService";
 import {
   shouldQueryCicEswatiniDirectory,
   fetchCicEswatiniContractors,
@@ -149,10 +159,11 @@ import {
 } from "./server/services/contactLookupService";
 import { imageAssistant, matchIndustryTaxonomy, INDUSTRY_TAXONOMY } from "./server/image/index.js";
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { getFirestore, doc, getDoc, updateDoc, setDoc, deleteDoc, collection, query, where, getDocs } from "firebase/firestore";
+import { getFirestore, setLogLevel, doc, getDoc, updateDoc, setDoc, deleteDoc, collection, query, where, getDocs } from "firebase/firestore";
 import {
   applySecurityHeaders,
   configureCorsAndCsrf,
+  validateCsrfProtection,
   globalRateLimiter,
   RATE_LIMIT_CONFIGS,
   validatePayloadSize,
@@ -166,14 +177,43 @@ import {
   globalWebhookTracker,
   sanitizeApiError
 } from "./server/apiSecurity";
+import { parseAllowedOrigins, normalizeEnvironment } from "./src/lib/appConfig";
+import {
+  AuthenticatedUser,
+  assertNoDevAuthBypassInProduction,
+  verifyFirebaseIdToken,
+  resolveServerUserRole,
+  isAdminUser,
+  detectSpoofedIdentityHeaders,
+  emitSecurityAuditEvent,
+  isProductionRuntime,
+  safeLogAuthTokenSummary
+} from "./server/authSecurity";
 
 import fs from "fs";
 
 dotenv.config();
 
+// Fail closed at startup if any development/preview auth bypass flag is set in production
+assertNoDevAuthBypassInProduction(process.env);
+
 // Centralized configuration validation (Micro-Phase 17C)
 const configValidation = initializeServerConfig();
 const serverConfig = configValidation.config;
+
+function resolveRuntimeCorsConfig() {
+  const prod = isProductionRuntime(process.env);
+  const nodeEnv = normalizeEnvironment(process.env.NODE_ENV);
+  const env = prod ? "production" : nodeEnv;
+  const hasExplicitEnvOrigins = process.env.ALLOWED_ORIGINS !== undefined;
+  const allowedOrigins = hasExplicitEnvOrigins
+    ? parseAllowedOrigins(process.env.ALLOWED_ORIGINS, env).filter((o) => o !== "*")
+    : (serverConfig.allowedOrigins || []).filter((o) => o !== "*");
+  return {
+    allowedOrigins,
+    isDevOrTest: !prod && !hasExplicitEnvOrigins && env === "development"
+  };
+}
 
 let firebaseConfigFile: any = {};
 try {
@@ -197,6 +237,7 @@ const firebaseConfig = {
 
 let db: any = null;
 if (firebaseConfig.projectId) {
+  setLogLevel("error");
   const firebaseApp = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
   db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 }
@@ -221,18 +262,18 @@ app.use((req, res, next) => {
 // Security Headers (Micro-Phase 17D)
 app.use(applySecurityHeaders);
 
-// Allowed Origins, CORS & CSRF Protection Middleware (Micro-Phase 17D)
-app.use(configureCorsAndCsrf({
-  allowedOrigins: serverConfig.allowedOrigins,
-  isDevOrTest: serverConfig.env === "development" || serverConfig.env === "testing"
-}));
+// Strict Allowed Origins, CORS & Preflight Middleware (Micro-Phase 20A-0R)
+app.use(configureCorsAndCsrf(() => resolveRuntimeCorsConfig()));
 
-// Vercel serverless compatibility: avoid body-parser hang on already-parsed string or Buffer bodies
+// Vercel serverless compatibility: preserve rawBody for webhook HMAC validation and parse string/Buffer bodies safely
 app.use((req: any, _res: any, next: any) => {
   if (Buffer.isBuffer(req.body)) {
-    req.body = req.body.toString("utf-8");
+    const rawStr = req.body.toString("utf-8");
+    if (!req.rawBody) req.rawBody = rawStr;
+    req.body = rawStr;
   }
   if (typeof req.body === "string") {
+    if (!req.rawBody) req.rawBody = req.body;
     const trimmed = req.body.trim();
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
@@ -250,7 +291,52 @@ app.use((req: any, _res: any, next: any) => {
 
 // Strict 2MB payload limit to prevent memory exhaustion and DoS attacks (Rule 39, Micro-Phase 17D)
 app.use(validatePayloadSize(2 * 1024 * 1024));
-app.use(express.json({ limit: "2mb" }));
+app.use(
+  express.json({
+    limit: "2mb",
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf.toString("utf8");
+    }
+  })
+);
+
+// Wire CSRF protection on state-changing browser API requests (excludes HMAC-authenticated webhook receivers)
+app.use("/api", (req, res, next) => {
+  if (req.path.startsWith("/webhooks/") || req.path === "/subscriptions/billing-webhook") {
+    return next();
+  }
+  const method = req.method.toUpperCase();
+  if (!["POST", "PUT", "DELETE", "PATCH"].includes(method)) {
+    return next();
+  }
+  const corsCfg = resolveRuntimeCorsConfig();
+  if (corsCfg.isDevOrTest) {
+    return next();
+  }
+  const hasBrowserContext = Boolean(req.headers.origin || req.headers.referer || req.headers.cookie);
+  if (!hasBrowserContext) {
+    return next();
+  }
+  const csrfCheck = validateCsrfProtection(
+    { method: req.method, headers: req.headers as Record<string, string | undefined> },
+    corsCfg.allowedOrigins
+  );
+  if (!csrfCheck.allowed) {
+    emitSecurityAuditEvent({
+      eventType: "CSRF_VALIDATION_FAILED",
+      outcome: "DENIED",
+      action: `csrf_block_${method}_${req.path}`,
+      reason: csrfCheck.error,
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"] as string
+    });
+    return res.status(403).json({
+      error: csrfCheck.error || "Forbidden: CSRF validation failed.",
+      code: "CSRF_FAILED"
+    });
+  }
+  return next();
+});
 
 // Specific Tiered Rate Limiters Partitioned by Cost & Operation (Micro-Phase 17D)
 const authLimiter = globalRateLimiter.createMiddleware("auth", RATE_LIMIT_CONFIGS.auth.maxRequests, RATE_LIMIT_CONFIGS.auth.windowMs);
@@ -269,145 +355,200 @@ const webhookLimiter = globalRateLimiter.createMiddleware("webhooks", RATE_LIMIT
 // Global baseline rate limiter (120 req / 1 min)
 app.use("/api", globalRateLimiter.createMiddleware("global", 120, 60 * 1000));
 
-// Firebase Auth Token verification middleware for Express API routes
+// Firebase Auth Token verification middleware for Express API routes (Micro-Phase 20A-0R)
 interface AuthenticatedRequest extends express.Request {
-  user?: {
-    uid: string;
-    email?: string;
-    role?: string;
-    customerId?: string;
-    businessId?: string;
-    sessionExpiresAt?: string;
+  user?: AuthenticatedUser;
+}
+
+const serverSandboxSessions = new Map<string, any>();
+let sandboxSessionsHydrated = false;
+function hydrateSandboxSessions(): void {
+  if (sandboxSessionsHydrated) return;
+  sandboxSessionsHydrated = true;
+  const saved = readAtomicJson<Record<string, any>>("billing", "sandbox_checkout_sessions.json");
+  if (saved && typeof saved === "object") {
+    for (const [k, v] of Object.entries(saved)) {
+      serverSandboxSessions.set(k, v);
+    }
+  }
+}
+function saveSandboxSession(sessionId: string, sessionObj: any): void {
+  hydrateSandboxSessions();
+  serverSandboxSessions.set(sessionId, sessionObj);
+  try {
+    const obj: Record<string, any> = {};
+    for (const [k, v] of serverSandboxSessions.entries()) {
+      obj[k] = v;
+    }
+    writeAtomicJson("billing", "sandbox_checkout_sessions.json", obj);
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function authenticateBearerToken(
+  req: AuthenticatedRequest,
+  idToken: string
+): Promise<{ user?: AuthenticatedUser; error?: string; errorCode?: string }> {
+  const verification = await verifyFirebaseIdToken(idToken, {
+    projectId: firebaseConfig.projectId,
+    firebaseApiKey: firebaseConfig.apiKey
+  });
+
+  if (!verification.valid || !verification.claims || !verification.uid) {
+    return {
+      error: verification.error || "Unauthorized: Invalid or expired authentication token.",
+      errorCode: verification.errorCode || "UNAUTHORIZED"
+    };
+  }
+
+  let dbUserRole: string | null = null;
+  if (db) {
+    try {
+      const userSnap = await getDoc(doc(db, "users", verification.uid));
+      if (userSnap.exists()) {
+        const userData = userSnap.data();
+        if (typeof userData?.role === "string") {
+          dbUserRole = userData.role;
+        }
+      }
+    } catch {
+      // Fall back to claims/env owner check when Firestore read is unavailable
+    }
+  }
+
+  const roleInfo = resolveServerUserRole(verification.claims, { dbUserRole });
+
+  const spoofedHeaders = detectSpoofedIdentityHeaders({
+    headers: req.headers,
+    body: req.body
+  });
+  if (spoofedHeaders.length > 0) {
+    emitSecurityAuditEvent({
+      eventType: "IDENTITY_HEADER_SPOOFING_IGNORED",
+      outcome: "DENIED",
+      actorId: verification.uid,
+      actorRole: roleInfo.canonicalRole,
+      email: verification.email,
+      action: `spoofed_identity_headers_${req.method}_${req.path}`,
+      reason: `Client attempted to supply untrusted identity fields: ${spoofedHeaders.join(", ")}`,
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"] as string,
+      metadata: { spoofedHeaders }
+    });
+  }
+
+  return {
+    user: {
+      uid: verification.uid,
+      email: verification.email,
+      emailVerified: Boolean(verification.emailVerified),
+      name: verification.name,
+      role: roleInfo.role,
+      canonicalRole: roleInfo.canonicalRole,
+      isOwner: roleInfo.isOwner,
+      tokenIssuedAt: typeof verification.claims.iat === "number" ? verification.claims.iat : undefined,
+      tokenExpiresAt: typeof verification.claims.exp === "number" ? verification.claims.exp : undefined,
+      authProvider: verification.claims.firebase?.sign_in_provider
+    }
   };
 }
 
 async function verifyAuthToken(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  try {
+    assertNoDevAuthBypassInProduction(process.env);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || "Security configuration violation." });
+  }
+
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return res.status(401).json({ error: "Authentication required. Missing Bearer token." });
   }
 
-  const idToken = authHeader.split("Bearer ")[1]?.trim();
+  const idToken = authHeader.slice(7).trim();
   if (!idToken) {
     return res.status(401).json({ error: "Authentication required. Invalid Bearer token format." });
   }
 
-  // Support secure test & development/preview sessions without bypassing authentication structure
-  if (idToken.startsWith("test_portal_") || idToken.startsWith("sess_") || idToken.startsWith("preview_") || idToken === "preview_super_admin") {
-    let uid = "test_user";
-    let role = "admin";
-    if (idToken.includes("preview_super_admin") || idToken.includes("admin")) {
-      uid = "preview_super_admin";
-      role = "admin";
-    } else {
-      const parts = idToken.split("_");
-      uid = parts.slice(1, -1).join("_") || parts[1] || "preview_user";
-      role = parts[parts.length - 1] === "admin" ? "admin" : "customer";
-    }
-    const isAdmin = role === "admin" || uid.includes("admin");
-    req.user = {
-      uid,
-      email: isAdmin ? "siphom.yati@gmail.com" : `${uid}@test.local`,
-      role: isAdmin ? "admin" : "customer",
-      sessionExpiresAt: new Date(Date.now() + 86400000).toISOString()
-    };
-    return next();
-  }
-
-  const apiKey = firebaseConfig.apiKey;
-  if (!apiKey) {
-    return res.status(500).json({ error: "Server authentication configuration missing." });
-  }
-
   try {
-    const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idToken })
-    });
-
-    if (!response.ok) {
-      const errData = await response.json().catch(() => ({}));
-      console.warn(`[Security Alert] Token verification failed for ${req.path}:`, errData);
-      return res.status(401).json({ error: "Unauthorized: Invalid or expired authentication token." });
+    const authRes = await authenticateBearerToken(req, idToken);
+    if (!authRes.user) {
+      emitSecurityAuditEvent({
+        eventType: "AUTH_TOKEN_REJECTED",
+        outcome: "DENIED",
+        action: `reject_token_${req.method}_${req.path}`,
+        reason: authRes.errorCode || authRes.error,
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"] as string,
+        metadata: { tokenSummary: safeLogAuthTokenSummary(idToken) }
+      });
+      return res.status(401).json({
+        error: authRes.error || "Unauthorized: Invalid or expired authentication token.",
+        code: authRes.errorCode || "UNAUTHORIZED"
+      });
     }
 
-    const data = await response.json();
-    if (data.users && data.users.length > 0) {
-      const user = data.users[0];
-      const isAdminEmail = user.email === 'siphom.yati@gmail.com';
-      req.user = {
-        uid: user.localId,
-        email: user.email,
-        role: isAdminEmail ? 'admin' : 'customer'
-      };
-      return next();
-    } else {
-      return res.status(401).json({ error: "Unauthorized: User account not found." });
-    }
-  } catch (err: any) {
-    console.error("[Security Alert] ID Token verification exception:", err);
+    req.user = authRes.user;
+    return next();
+  } catch {
     return res.status(401).json({ error: "Unauthorized: Token verification failed." });
   }
 }
 
-// Optional Auth middleware: populates req.user if valid token provided, otherwise continues as guest
+function requireAdminRole(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  if (!req.user?.uid) {
+    return res.status(401).json({ error: "Authentication required." });
+  }
+  if (!isAdminUser(req.user)) {
+    emitSecurityAuditEvent({
+      eventType: "ADMIN_ACCESS_DENIED",
+      outcome: "DENIED",
+      actorId: req.user.uid,
+      actorRole: req.user.canonicalRole,
+      email: req.user.email,
+      action: `forbidden_admin_${req.method}_${req.path}`,
+      reason: "Administrative privilege required",
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"] as string
+    });
+    return res.status(403).json({
+      error: "Forbidden: Administrative privilege required.",
+      code: "ADMIN_REQUIRED"
+    });
+  }
+  return next();
+}
+
+// Optional Auth middleware: allows anonymous access ONLY when no Authorization header is supplied;
+// rejects invalid or bypass tokens explicitly if supplied.
 async function optionalAuthToken(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  if (!authHeader) {
     return next();
   }
-
-  const idToken = authHeader.split("Bearer ")[1]?.trim();
-  if (!idToken) return next();
-
-  if (idToken.startsWith("test_portal_") || idToken.startsWith("sess_") || idToken.startsWith("preview_") || idToken === "preview_super_admin") {
-    let uid = "test_user";
-    let role = "admin";
-    if (idToken.includes("preview_super_admin") || idToken.includes("admin")) {
-      uid = "preview_super_admin";
-      role = "admin";
-    } else {
-      const parts = idToken.split("_");
-      uid = parts.slice(1, -1).join("_") || parts[1] || "preview_user";
-      role = parts[parts.length - 1] === "admin" ? "admin" : "customer";
-    }
-    const isAdmin = role === "admin" || uid.includes("admin");
-    req.user = {
-      uid,
-      email: isAdmin ? "siphom.yati@gmail.com" : `${uid}@test.local`,
-      role: isAdmin ? "admin" : "customer",
-      sessionExpiresAt: new Date(Date.now() + 86400000).toISOString()
-    };
-    return next();
+  if (!authHeader.startsWith("Bearer ")) {
+    return res.status(401).json({ error: "Unauthorized: Invalid authorization header format." });
   }
 
-  const apiKey = firebaseConfig.apiKey;
-  if (!apiKey) return next();
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) {
+    return res.status(401).json({ error: "Unauthorized: Empty Bearer token." });
+  }
 
   try {
-    const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idToken })
-    });
-
-    if (response.ok) {
-      const data = await response.json();
-      if (data.users && data.users.length > 0) {
-        const u = data.users[0];
-        const isAdmin = u.email === "siphom.yati@gmail.com";
-        req.user = {
-          uid: u.localId,
-          email: u.email,
-          role: isAdmin ? "admin" : "customer"
-        };
-      }
+    const authRes = await authenticateBearerToken(req, idToken);
+    if (!authRes.user) {
+      return res.status(401).json({
+        error: authRes.error || "Unauthorized: Invalid authentication token.",
+        code: authRes.errorCode || "UNAUTHORIZED"
+      });
     }
-  } catch (err) {
-    // Proceed seamlessly without authenticated user context
+    req.user = authRes.user;
+    return next();
+  } catch {
+    return res.status(401).json({ error: "Unauthorized: Token verification failed." });
   }
-  next();
 }
 
 // Request validation helper
@@ -772,12 +913,15 @@ async function handleSearchAndDiscovery(req: express.Request, res: express.Respo
     });
 
     console.log(`[Search Cache] Serving cached results for query key: ${cacheKey}`);
+    const cachedOutcome: SearchOutcomeStatus = sortedCached.length > 0 ? "GENUINE_RESULTS" : "NO_RESULTS";
     return res.json({
       success: true,
       correlationId,
       businesses: sortedCached,
       groundingUrls: cached.groundingUrls,
       source: "cache",
+      searchOutcome: cachedOutcome,
+      providerStatuses: [] as ProviderStatusInfo[],
       isCached: true,
       cachedAt: cached.cachedAt,
       totalResults: sortedCached.length
@@ -806,6 +950,13 @@ async function handleSearchAndDiscovery(req: express.Request, res: express.Respo
       correlationId,
       error: "Live search provider is currently cooling down after consecutive requests. Please retry in a few seconds.",
       errorCode: "PROVIDER_OUTAGE",
+      searchOutcome: "PROVIDER_UNAVAILABLE" as SearchOutcomeStatus,
+      providerStatuses: [{
+        provider: "Google Search Grounding",
+        status: "UNAVAILABLE",
+        resultCount: 0,
+        message: "Search provider circuit is open due to consecutive failures."
+      }] as ProviderStatusInfo[],
       status: 503,
       businesses: []
     });
@@ -912,6 +1063,27 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
       });
       const explicitUrlMatch = (keywords || "").match(/https?:\/\/[^\s"'<>]+/i);
 
+      let cicProviderStatus: ProviderStatusInfo = {
+        provider: "CIC Eswatini Registry",
+        status: cicEnabled ? "EMPTY" : "SKIPPED",
+        resultCount: 0
+      };
+      let osmProviderStatus: ProviderStatusInfo = {
+        provider: "OpenStreetMap Overpass/Nominatim",
+        status: "EMPTY",
+        resultCount: 0
+      };
+      let customDirProviderStatus: ProviderStatusInfo = {
+        provider: "Custom Directory URL",
+        status: explicitUrlMatch ? "EMPTY" : "SKIPPED",
+        resultCount: 0
+      };
+      let aiProviderStatus: ProviderStatusInfo = {
+        provider: "Google Search Grounding",
+        status: "EMPTY",
+        resultCount: 0
+      };
+
       const cicPromise = cicEnabled
         ? fetchCicEswatiniContractors({
             category,
@@ -920,8 +1092,21 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             keywords,
             page,
             pageSize: 15
+          }).then((resCic) => {
+            cicProviderStatus = {
+              provider: "CIC Eswatini Registry",
+              status: resCic.leads.length > 0 ? "OK" : "EMPTY",
+              resultCount: resCic.leads.length
+            };
+            return resCic;
           }).catch((err) => {
             console.log("[CIC Directory Lookup] Non-fatal error:", err?.message || err);
+            cicProviderStatus = {
+              provider: "CIC Eswatini Registry",
+              status: "ERROR",
+              resultCount: 0,
+              message: err?.message || "CIC directory lookup failed"
+            };
             return { leads: [] as any[], totalMatched: 0, directoryTotal: 0 };
           })
         : Promise.resolve({ leads: [] as any[], totalMatched: 0, directoryTotal: 0 });
@@ -933,17 +1118,51 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         keywords,
         page,
         pageSize: 12
+      }).then((resOsm) => {
+        osmProviderStatus = {
+          provider: "OpenStreetMap Overpass/Nominatim",
+          status: resOsm.leads.length > 0 ? "OK" : "EMPTY",
+          resultCount: resOsm.leads.length
+        };
+        return resOsm;
       }).catch((err) => {
         console.log("[OSM Global Lookup] Non-fatal error:", err?.message || err);
+        osmProviderStatus = {
+          provider: "OpenStreetMap Overpass/Nominatim",
+          status: "ERROR",
+          resultCount: 0,
+          message: err?.message || "OSM registry lookup failed"
+        };
         return { leads: [] as any[], totalMatched: 0 };
       });
 
       const customDirPromise = explicitUrlMatch
-        ? fetchDirectoryUrlLeads(explicitUrlMatch[0], locationStr, category).catch(() => [] as any[])
+        ? fetchDirectoryUrlLeads(explicitUrlMatch[0], locationStr, category).then((leads) => {
+            customDirProviderStatus = {
+              provider: "Custom Directory URL",
+              status: leads.length > 0 ? "OK" : "EMPTY",
+              resultCount: leads.length
+            };
+            return leads;
+          }).catch((err) => {
+            customDirProviderStatus = {
+              provider: "Custom Directory URL",
+              status: "ERROR",
+              resultCount: 0,
+              message: err?.message || "Custom directory fetch failed"
+            };
+            return [] as any[];
+          })
         : Promise.resolve([] as any[]);
 
       const aiSearchPromise = (() => {
         if (!isApiKeyConfigured()) {
+          aiProviderStatus = {
+            provider: "Google Search Grounding",
+            status: "UNAVAILABLE",
+            resultCount: 0,
+            message: "Gemini API key not configured."
+          };
           return Promise.resolve({
             aiBusinesses: [] as any[],
             gUrls: [] as string[],
@@ -958,6 +1177,12 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           );
           cooldownErr.status = 429;
           cooldownErr.code = 429;
+          aiProviderStatus = {
+            provider: "Google Search Grounding",
+            status: "RATE_LIMITED",
+            resultCount: 0,
+            message: cooldownErr.message
+          };
           return Promise.resolve({
             aiBusinesses: [] as any[],
             gUrls: [] as string[],
@@ -986,13 +1211,25 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             const aiBusinesses = extractBusinessesFromJson(text);
             const groundingChunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
             const gUrls = groundingChunks.map((c: any) => c.web?.uri).filter(Boolean);
+            aiProviderStatus = {
+              provider: "Google Search Grounding",
+              status: aiBusinesses.length > 0 ? "OK" : "EMPTY",
+              resultCount: aiBusinesses.length
+            };
             return { aiBusinesses, gUrls, aiError: null as any, aiNotice: null as string | null };
           } catch (searchErr: any) {
             const classified = classifySearchError(searchErr);
             recordProviderOutcome(false, classified.isTransient);
+            const isRateLimit = isQuotaExceededError(searchErr) || classified.errorCode === "RATE_LIMITED";
             const quotaNotice = isQuotaExceededError(searchErr)
               ? "Live AI web search is temporarily at quota limit — showing verified directory & registry results."
               : `Live AI web search notice (${classified.errorCode}) — showing verified directory & registry results.`;
+            aiProviderStatus = {
+              provider: "Google Search Grounding",
+              status: isRateLimit ? "RATE_LIMITED" : "ERROR",
+              resultCount: 0,
+              message: classified.message
+            };
             console.log(`[Search Grounding Fallback] '${category}' in '${city}' (${classified.errorCode}): ${classified.message}`);
             return {
               aiBusinesses: [] as any[],
@@ -1011,6 +1248,13 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         aiSearchPromise
       ]);
 
+      const providerStatuses: ProviderStatusInfo[] = [
+        ...(cicEnabled ? [cicProviderStatus] : []),
+        osmProviderStatus,
+        ...(explicitUrlMatch ? [customDirProviderStatus] : []),
+        aiProviderStatus
+      ];
+
       groundingUrls = Array.from(new Set([
         ...(aiSearchResult.gUrls || []),
         ...(cicResult.leads.length > 0 ? [CIC_DIRECTORY_PAGE_URL] : [])
@@ -1019,7 +1263,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
       // Merge live registries (CIC Eswatini + OpenStreetMap Global) + custom URL leads + Gemini Web Search leads
       const mergedMap = new Map<string, any>();
       const mergeCandidate = (item: any) => {
-        if (!item || !item.name) return;
+        if (!item || !item.name || isSimulatedBusinessRecord(item)) return;
         const itemSocial = mergeSocialProfiles(
           item.socialProfiles,
           extractSocialProfilesFromUrls([
@@ -1040,7 +1284,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         if (!existing) {
           mergedMap.set(key, {
             ...item,
-            ...(itemSocial ? { socialProfiles: itemSocial, hasSocial: true } : {})
+            ...(itemSocial ? { socialProfiles: itemSocial, hasSocial: true } : { hasSocial: false })
           });
           return;
         }
@@ -1088,67 +1332,42 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             rating: r.rating,
             reviewsCount: r.reviewsCount,
             hasWebsite: !!r.websiteUrl,
-            hasSocial: true,
+            hasSocial: false,
+            evidenceList: r.evidenceList,
             description: r.description,
             verificationNotes: `Verified listing on ${r.directorySource} at ${r.address}.`
           }));
         } else {
-          console.log(`[Search Directory Notice] Serving local catalog index for ${category} in ${locationStr} (AI search notice: ${aiSearchResult.aiError?.message || "quota limit"}).`);
-          const generated = generateMockBusinesses(city, category, country, keywords, page);
-          const countryCfg = detectCountryFromLocation(locationStr);
-          const cCode = countryCfg.countryCode;
-
-          rawBusinesses = generated.map((b) => {
-            let dirSrcUrl = `https://www.yellowpages.com/search?search_terms=${encodeURIComponent(category)}&geo_location_terms=${encodeURIComponent(city)}`;
-            if (cCode === "SZ") {
-              dirSrcUrl = `https://yellowpages.co.sz/directory/${city.toLowerCase()}/${category.toLowerCase()}`;
-            } else if (cCode === "ZA") {
-              dirSrcUrl = `https://www.yellowpages.co.za/search/${category.toLowerCase()}/${city.toLowerCase()}`;
-            } else if (cCode === "GB") {
-              dirSrcUrl = `https://www.yell.com/ucs/UcsSearchAction.do?keywords=${encodeURIComponent(category)}&location=${encodeURIComponent(city)}`;
-            }
-
-            // ZERO-FABRICATION MANDATE: Never invent fake phone digits or emails in procedural fallback
-            return {
-              name: b.name,
-              address: b.addr,
-              phone: "Unlisted",
-              email: null,
-              websiteUrl: null,
-              sourceUrl: dirSrcUrl,
-              directorySource: "National Business Directory Index",
-              rating: 4.2,
-              reviewsCount: 8,
-              hasWebsite: false,
-              hasSocial: true,
-              description: b.desc,
-              verificationNotes: `Catalog listing in ${locationStr}. Direct phone & email unlisted.`
-            };
-          });
+          rawBusinesses = [];
         }
       }
 
-      // Vigorous deep contact lookup for leads still missing verified email or phone
-      const deepLookupOutcome = await deepLookupContactsForBusinesses(rawBusinesses, {
-        city,
-        country,
-        category,
-        groundingUrls,
-        maxWebScrapes: process.env.VERCEL ? 12 : 16,
-        maxAiLookups: process.env.VERCEL ? 8 : 12,
-        timeoutBudgetMs: process.env.VERCEL ? 18000 : 28000
-      });
+      // Vigorous deep contact lookup ONLY when genuine raw businesses exist
+      const deepLookupOutcome = rawBusinesses.length > 0
+        ? await deepLookupContactsForBusinesses(rawBusinesses, {
+            city,
+            country,
+            category,
+            groundingUrls,
+            maxWebScrapes: process.env.VERCEL ? 12 : 16,
+            maxAiLookups: process.env.VERCEL ? 8 : 12,
+            timeoutBudgetMs: process.env.VERCEL ? 18000 : 28000
+          })
+        : {
+            businesses: [] as any[],
+            emailsDiscovered: 0,
+            phonesDiscovered: 0,
+            websitesDiscovered: 0,
+            socialProfilesDiscovered: 0
+          };
       rawBusinesses = deepLookupOutcome.businesses;
 
-      // Compute deficit counts, verified evidence, and opportunity scores
+      // Compute deficit counts, verified evidence, and separated opportunity scores
       const enrichedData = rawBusinesses.map((b: any) => {
         const rating = typeof b.rating === "number" ? Math.max(0, Math.min(5, b.rating)) : 0;
         const reviewsCount = typeof b.reviewsCount === "number" ? Math.max(0, b.reviewsCount) : 0;
         const rawWebUrl = (b.websiteUrl && b.websiteUrl !== "null" && b.websiteUrl.trim() !== "") ? b.websiteUrl.trim() : "";
         const hasCandidateUrl = rawWebUrl.length > 0;
-        
-        const websiteStatus = determineWebsiteStatusFromAudit(null, rawWebUrl, b.hasSocial, b.directorySource);
-        const isLiveWebsite = websiteStatus === "LIVE" || websiteStatus === "WEBSITE_LIVE" || websiteStatus === "WEBSITE_CONFIRMED";
 
         // Validate and format phone with strict 8-digit Eswatini & international rules
         const phoneValidation = validateAndFormatPhone(b.phone, `${b.address || ""} ${locationStr}`);
@@ -1173,7 +1392,10 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             rawWebUrl
           ])
         );
-        const hasAnySocial = hasAnySocialProfile(mergedSocialProfiles) || Boolean(b.hasSocial);
+        const hasAnySocial = hasAnySocialProfile(mergedSocialProfiles);
+
+        const websiteStatus = determineWebsiteStatusFromAudit(null, rawWebUrl, hasAnySocial, b.directorySource);
+        const isLiveWebsite = websiteStatus === "LIVE" || websiteStatus === "WEBSITE_LIVE" || websiteStatus === "WEBSITE_CONFIRMED";
 
         const presence: any = {
           hasWebsite: isLiveWebsite,
@@ -1185,8 +1407,8 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           isSsl: false,
           isAudited: false,
           hasEmail,
-          facebookStatus: mergedSocialProfiles?.facebook ? "active" : (hasAnySocial ? "active" : "none"),
-          instagramStatus: mergedSocialProfiles?.instagram ? "active" : (b.hasSocial && !mergedSocialProfiles ? "weak" : "none"),
+          facebookStatus: mergedSocialProfiles?.facebook ? "active" : "none",
+          instagramStatus: mergedSocialProfiles?.instagram ? "active" : "none",
           ...(mergedSocialProfiles ? { socialProfiles: mergedSocialProfiles } : {}),
           googleProfileQuality: "fair",
           reviewCountStatus: reviewsCount < 10 ? (reviewsCount === 0 ? "unlisted" : "few") : "average",
@@ -1197,7 +1419,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             ? "complete"
             : ((validatedPhone !== "Unlisted" || hasEmail) ? "partial" : "missing")
         };
-        
+
         const defs = computeDefaultDeficits(presence);
         if (!cleanEmail && validatedPhone === "Unlisted") {
           defs.missingContact = true;
@@ -1209,12 +1431,12 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         const detailedDefs = computeDetailedDeficits(presence);
         presence.detailedDeficits = detailedDefs;
         const defCount = Object.values(defs).filter(Boolean).length;
-        
+
         const presenceScore = calculatePresenceScore(presence, rating, reviewsCount);
         const businessQualityScore = calculateBusinessQualityScore(rating, reviewsCount, presence);
         const digitalDeficitScore = calculateDigitalDeficitScore(presence);
         const opportunityScore = calculateOpportunityScore(presence, rating, reviewsCount);
-        
+
         let assignedSourceUrl: string | undefined = undefined;
         if (b.sourceUrl && typeof b.sourceUrl === "string" && b.sourceUrl.startsWith("http")) {
           assignedSourceUrl = b.sourceUrl;
@@ -1230,6 +1452,10 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           }
         }
 
+        const nowIso = new Date().toISOString();
+        const entityExcerpt = (typeof b.description === "string" && b.description.trim().length > 10)
+          ? b.description.trim()
+          : `${b.name || "Listed business"} at ${b.address || locationStr}${validatedPhone !== "Unlisted" ? ` (${validatedPhone})` : ""}.`;
         const evidenceList: any[] = Array.isArray(b.evidenceList) ? [...b.evidenceList] : [];
         if (assignedSourceUrl && !evidenceList.some((e: any) => (e.url || e.sourceUrl) === assignedSourceUrl)) {
           const urlNorm = normalizeUrl(assignedSourceUrl);
@@ -1245,7 +1471,11 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
             url: assignedSourceUrl,
             sourceUrl: assignedSourceUrl,
             title: `${b.name} - ${b.directorySource || "Directory Reference"}`,
-            retrievedAt: new Date().toISOString(),
+            retrievedAt: nowIso,
+            lastCheckedAt: nowIso,
+            isStale: false,
+            excerpt: entityExcerpt,
+            evidenceText: entityExcerpt,
             supports: [
               "businessName",
               "name",
@@ -1305,6 +1535,25 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           presence
         });
 
+        const structuredAssessment = calculateStructuredOpportunityResult(
+          {
+            name: b.name,
+            category: b.category || category,
+            address: b.address || `${city}, ${country}`,
+            phone: validatedPhone,
+            email: cleanEmail,
+            rating,
+            reviewsCount,
+            presence,
+            verificationState
+          },
+          rating,
+          reviewsCount,
+          b.category || category,
+          validatedPhone,
+          b.address || `${city}, ${country}`
+        );
+
         const enrichedBiz: any = {
           id: deterministicIdentity.businessId,
           name: b.name || "Local Establishment",
@@ -1322,9 +1571,12 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           providerName: b.directorySource || directorySource || "Google Search Grounding",
           providerId: String(b.sourceId || assignedSourceUrl || deterministicIdentity.businessId),
           sourceUrl: assignedSourceUrl,
-          retrievedAt: new Date().toISOString(),
+          retrievedAt: nowIso,
           evidenceList,
           verificationState,
+          recordClassification: "REQUIRES_REVIEW",
+          pipelineEligibility: "REQUIRES_REVIEW",
+          reviewState: "PENDING",
           salesStage: "DISCOVERED",
           isDemo: false,
           dataType: "real",
@@ -1346,23 +1598,24 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           digitalDeficitScore,
           websiteOpportunityScore: opportunityScore,
           opportunityScore,
+          separatedScores: structuredAssessment.separatedScores,
           websiteNeedStatus: isLiveWebsite ? "NEEDS_MODERNIZATION" : "UNCONFIRMED_NEED",
           assessmentStatus: "UNCHECKED",
           opportunityConfidence: "UNCONFIRMED",
           prospectStatus: "New",
           evidence: {
-            checkedAt: new Date().toISOString(),
-            source: b.directorySource || "Live Directory Grounding (Google Search)",
+            checkedAt: nowIso,
+            source: b.directorySource || "Live Directory Grounding",
             httpStatus: hasCandidateUrl ? "Website Candidate (Unchecked)" : "No Domain Listed / Directory Only",
             responseTimeMs: null,
             websiteVerified: false,
             verificationStatus: "directory_found",
             sourceUrls: assignedSourceUrl ? [assignedSourceUrl] : [],
-            notes: b.verificationNotes || (hasCandidateUrl 
-              ? `Discovered on ${b.directorySource || "directory"}. Candidate web domain detected (${rawWebUrl}) but unchecked.` 
-              : `Discovered on ${b.directorySource || "directory"}. Confirmed no corporate website or domain indexed. Identity & contact details unverified.`)
+            notes: b.verificationNotes || (hasCandidateUrl
+              ? `Discovered on ${b.directorySource || "directory"}. Candidate web domain detected (${rawWebUrl}) but unchecked.`
+              : `Discovered on ${b.directorySource || "directory"}. No website was discovered in indexed sources; this does not prove no website exists.`)
           },
-          description: b.description || `Real-world local establishment operating in ${locationStr}.`
+          description: b.description || ""
         };
 
         enrichedBiz.truthProfile = buildBusinessTruthProfile(enrichedBiz);
@@ -1385,15 +1638,41 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         return (b.relevanceScore || 0) - (a.relevanceScore || 0);
       });
 
-      // Save to short-term search cache
-      setCachedSearchResults(cacheKey, dedupedBizs, groundingUrls);
+      const activeStatuses = providerStatuses.filter(p => p.status !== "SKIPPED");
+      const anyError = activeStatuses.some(p => p.status === "ERROR" || p.status === "RATE_LIMITED");
+      const anyUnavailable = activeStatuses.some(p => p.status === "UNAVAILABLE");
+      const allProvidersUnavailableOrError = activeStatuses.length > 0 && activeStatuses.every(p => p.status !== "OK" && p.status !== "EMPTY");
+
+      let searchOutcome: SearchOutcomeStatus;
+      let outcomeNotice: string | undefined = aiSearchResult.aiNotice || undefined;
+
+      if (dedupedBizs.length > 0) {
+        searchOutcome = "GENUINE_RESULTS";
+        setCachedSearchResults(cacheKey, dedupedBizs, groundingUrls);
+      } else if (allProvidersUnavailableOrError) {
+        searchOutcome = anyError ? "PROVIDER_ERROR" : "PROVIDER_UNAVAILABLE";
+        if (!outcomeNotice) {
+          outcomeNotice = "Live business discovery providers are currently unavailable or rate-limited. No synthetic businesses were generated.";
+        }
+      } else if (anyError || anyUnavailable) {
+        searchOutcome = "SEARCH_INCOMPLETE";
+        if (!outcomeNotice) {
+          outcomeNotice = "No matching real businesses were found across responding directories; at least one search provider encountered an error or cooldown.";
+        }
+      } else {
+        searchOutcome = "NO_RESULTS";
+        outcomeNotice = `No authentic registered businesses matched "${category}" in ${locationStr}. Try broadening your category or location.`;
+      }
 
       return {
         success: true,
         businesses: dedupedBizs,
         totalResults: dedupedBizs.length,
+        searchOutcome,
+        isPartial: (anyError || anyUnavailable) && dedupedBizs.length > 0,
+        providerStatuses,
         source: cicResult.leads.length > 0 ? "live_verified_search_with_cic_registry" : "live_verified_search",
-        ...(aiSearchResult.aiNotice ? { notice: aiSearchResult.aiNotice } : {}),
+        ...(outcomeNotice ? { notice: outcomeNotice } : {}),
         groundingUrls,
         deepContactStats: {
           cicMatchedCount: cicResult.leads.length,
@@ -1446,11 +1725,19 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
     console.info(`[Search Directory Notice] Query for '${category}' in '${city}' (${classified.errorCode}):`, error.message || error);
 
     // Return explicit error status response with empty businesses
+    const errOutcome: SearchOutcomeStatus = classified.errorCode === "PROVIDER_OUTAGE" ? "PROVIDER_UNAVAILABLE" : "PROVIDER_ERROR";
     res.status(classified.statusCode || 500).json({
       success: false,
       correlationId,
       error: classified.message || "Live directory search is currently unavailable. Please try again.",
       errorCode: classified.errorCode,
+      searchOutcome: errOutcome,
+      providerStatuses: [{
+        provider: directorySource || "Live Search Grounding",
+        status: classified.errorCode === "RATE_LIMITED" ? "RATE_LIMITED" : "ERROR",
+        resultCount: 0,
+        message: classified.message
+      }] as ProviderStatusInfo[],
       status: classified.statusCode || 500,
       businesses: [],
       retryAfterSeconds: classified.retryAfterSeconds
@@ -1458,9 +1745,9 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
   }
 }
 
-app.post(["/api/search", "/search", "/api", "/"], optionalAuthToken, searchLimiter, handleSearchAndDiscovery);
-app.post(["/api/discover-prospects", "/discover-prospects"], optionalAuthToken, searchLimiter, handleSearchAndDiscovery);
-app.post("/api/enrich-contacts", optionalAuthToken, searchLimiter, async (req, res) => {
+app.post(["/api/search", "/search", "/api", "/"], verifyAuthToken, searchLimiter, handleSearchAndDiscovery);
+app.post(["/api/discover-prospects", "/discover-prospects"], verifyAuthToken, searchLimiter, handleSearchAndDiscovery);
+app.post("/api/enrich-contacts", verifyAuthToken, searchLimiter, async (req, res) => {
   try {
     const rawBusinesses = Array.isArray(req.body?.businesses) ? req.body.businesses.slice(0, 25) : [];
     if (rawBusinesses.length === 0) {
@@ -1541,7 +1828,7 @@ app.get(["/api/search", "/search"], (_req, res) => {
 });
 
 // Admin Route: Search Provider Operational Metrics & Diagnostic Telemetry
-app.get("/api/admin/search-metrics", verifyAuthToken, adminLimiter, (req, res) => {
+app.get("/api/admin/search-metrics", verifyAuthToken, requireAdminRole, adminLimiter, (_req, res) => {
   try {
     const metrics = getSearchOperationalMetrics(isCircuitOpen());
     res.json({
@@ -1557,11 +1844,10 @@ app.get("/api/admin/search-metrics", verifyAuthToken, adminLimiter, (req, res) =
 });
 
 // Admin Route: Safe Configuration & Environment Diagnostics (Micro-Phase 17C)
-app.get("/api/admin/config-summary", verifyAuthToken, adminLimiter, (req, res) => {
+app.get("/api/admin/config-summary", verifyAuthToken, requireAdminRole, adminLimiter, (req, res) => {
   try {
-    const callerRole = (req as any).user?.role || "CUSTOMER";
-    const userEmail = (req as any).user?.email;
-    if (!["ADMIN", "SUPER_ADMIN", "MANAGER"].includes(callerRole) && userEmail !== "siphom.yati@gmail.com") {
+    const caller = (req as AuthenticatedRequest).user;
+    if (!isAdminUser(caller)) {
       return res.status(403).json({ success: false, error: "Administrative privilege required to view configuration summary" });
     }
     const safeSummary = formatSafeConfigSummary(getServerConfig());
@@ -1577,59 +1863,42 @@ app.get("/api/admin/config-summary", verifyAuthToken, adminLimiter, (req, res) =
   }
 });
 
-// Authentication verification & rate limiting endpoint (Micro-Phase 17D)
+// Authentication verification & rate limiting endpoint (Micro-Phase 20A-0R)
 app.post("/api/auth/session", authLimiter, async (req, res) => {
   const { idToken } = req.body || {};
   if (!idToken || typeof idToken !== "string") {
     return res.status(400).json({ error: "Missing or invalid idToken." });
   }
 
-  // Support dev/test session tokens
-  if (idToken.startsWith("test_portal_") || idToken.startsWith("sess_")) {
-    const parts = idToken.split("_");
-    const uid = parts[2] || "test_user";
-    const role = parts[3] || (parts[2]?.includes("admin") ? "admin" : "customer");
-    return res.json({
-      success: true,
-      user: {
-        uid,
-        email: `${uid}@test.local`,
-        role
-      }
-    });
-  }
-
-  const apiKey = firebaseConfig.apiKey;
-  if (!apiKey) {
-    return res.status(500).json({ error: "Server authentication configuration missing." });
-  }
-
   try {
-    const response = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${apiKey}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ idToken })
-    });
-
-    if (!response.ok) {
-      return res.status(401).json({ error: "Unauthorized: Invalid or expired authentication token." });
-    }
-
-    const data = await response.json();
-    if (data.users && data.users.length > 0) {
-      const user = data.users[0];
-      const isAdminEmail = user.email === "siphom.yati@gmail.com";
-      return res.json({
-        success: true,
-        user: {
-          uid: user.localId,
-          email: user.email,
-          role: isAdminEmail ? "admin" : "customer"
-        }
+    const authRes = await authenticateBearerToken(req as AuthenticatedRequest, idToken);
+    if (!authRes.user) {
+      emitSecurityAuditEvent({
+        eventType: "AUTH_SESSION_REJECTED",
+        outcome: "DENIED",
+        action: "auth_session_verify",
+        reason: authRes.errorCode || authRes.error,
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"] as string,
+        metadata: { tokenSummary: safeLogAuthTokenSummary(idToken) }
+      });
+      return res.status(401).json({
+        error: authRes.error || "Unauthorized: Invalid or expired authentication token.",
+        code: authRes.errorCode || "UNAUTHORIZED"
       });
     }
 
-    return res.status(401).json({ error: "Unauthorized: User account not found." });
+    return res.json({
+      success: true,
+      user: {
+        uid: authRes.user.uid,
+        email: authRes.user.email,
+        emailVerified: authRes.user.emailVerified,
+        role: authRes.user.role,
+        canonicalRole: authRes.user.canonicalRole,
+        isOwner: authRes.user.isOwner
+      }
+    });
   } catch (err: any) {
     const sanitized = sanitizeApiError(err);
     return res.status(sanitized.status).json(sanitized);
@@ -1660,7 +1929,7 @@ app.post("/api/upload", verifyAuthToken, fileUploadLimiter, async (req: Authenti
 });
 
 // Module 4 API: AI Opportunity Analysis Generator
-app.post("/api/analyze", optionalAuthToken, aiGenLimiter, async (req, res) => {
+app.post("/api/analyze", verifyAuthToken, aiGenLimiter, async (req, res) => {
   const validation = validateAiGenerationPayload(req.body);
   if (!validation.valid) {
     return res.status(400).json({
@@ -1671,6 +1940,12 @@ app.post("/api/analyze", optionalAuthToken, aiGenLimiter, async (req, res) => {
   }
 
   const { business } = req.body;
+  if (isSimulatedBusinessRecord(business)) {
+    return res.status(400).json({
+      error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot enter genuine analysis pipelines.",
+      code: "SIMULATED_RECORD_BLOCKED"
+    });
+  }
   const opKey = `analyze:${business.id || business.name.toLowerCase().trim()}`;
 
   const { result, error } = await globalInFlightDeduplicator.executeOrDeduplicate(opKey, async () => {
@@ -2008,7 +2283,7 @@ function generateDefaultTemplateSite(business: any) {
 }
 
 // Real-time live URL Audit API
-app.post("/api/audit-url", optionalAuthToken, searchLimiter, async (req, res) => {
+app.post("/api/audit-url", verifyAuthToken, searchLimiter, async (req, res) => {
   const { url, businessName = "", category = "Professional Services" } = req.body;
   try {
     const auditResult = await auditLiveWebsite(url, businessName, category);
@@ -2069,21 +2344,26 @@ app.post("/api/audit-url", optionalAuthToken, searchLimiter, async (req, res) =>
 });
 
 // Multi-Point Business Verification & Evidence Check API
-app.post("/api/verify-business", optionalAuthToken, searchLimiter, async (req, res) => {
+app.post("/api/verify-business", verifyAuthToken, searchLimiter, async (req, res) => {
   const { business } = req.body;
   if (!business) {
     return res.status(400).json({ error: "Business parameter is required." });
   }
 
   try {
-    const isDemo = business.isDemo === true || business.dataType === "demo" || business.evidence?.verificationStatus === "sample_demo";
-    
+    const isDemo = isSimulatedBusinessRecord(business);
+    if (isDemo) {
+      return res.status(400).json({
+        error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot be verified as genuine businesses.",
+        code: "SIMULATED_RECORD_BLOCKED"
+      });
+    }
+
     let checklist: any = {};
     let summaryNotes = "";
 
-    if (isDemo || !isApiKeyConfigured()) {
-      // High-fidelity fallback / demo verification checklist matching the specified business context
-      const phoneClean = business.phone && business.phone !== "Unlisted" ? business.phone : "+268 2404 1234";
+    if (!isApiKeyConfigured()) {
+      const phoneClean = business.phone && business.phone !== "Unlisted" ? business.phone : "Unlisted";
       const hasWeb = !!business.presence?.hasWebsite;
       
       checklist = {
@@ -2106,10 +2386,10 @@ app.post("/api/verify-business", optionalAuthToken, searchLimiter, async (req, r
             : "Address not listed in directory source."
         },
         websiteAbsenceCheck: {
-          status: "passed",
+          status: hasWeb ? "passed" : "unconfirmed",
           details: hasWeb
-            ? `Website URL detected at "${business.presence?.websiteUrl || business.sourceUrl}". Reachability checked.`
-            : "No active domain or website detected in public search records."
+            ? `Website URL detected at "${business.presence?.websiteUrl || business.sourceUrl}". Reachability check required.`
+            : "No website was discovered in indexed sources; this does not prove no website exists."
         },
         operatingStatus: {
           status: "unconfirmed",
@@ -2122,14 +2402,14 @@ app.post("/api/verify-business", optionalAuthToken, searchLimiter, async (req, r
             : "No public rating metrics detected in source citation."
         },
         socialMediaPresence: {
-          status: business.presence?.facebookStatus !== "none" || business.presence?.instagramStatus !== "none" ? "passed" : "unconfirmed",
-          details: business.presence?.facebookStatus !== "none" || business.presence?.instagramStatus !== "none"
+          status: hasAnySocialProfile(getSocialProfilesForBusiness(business)) ? "passed" : "unconfirmed",
+          details: hasAnySocialProfile(getSocialProfilesForBusiness(business))
             ? "Public social channel links detected in search index."
             : "No social profile links detected in public index."
         },
         independentVerificationAuditStamp: {
           status: "passed",
-          details: `Multi-point data validation completed. Target profile evaluated: ${hasWeb ? "Active Website Tracked" : "No Website Detected"}.`
+          details: `Multi-point data validation completed. Target profile evaluated: ${hasWeb ? "Website Candidate Logged" : "No Website Discovered"}.`
         }
       };
 
@@ -2224,7 +2504,7 @@ Return a JSON object with this exact schema:
         }
       } catch (aiErr: any) {
         console.log("Live Gemini verification research notice, applying deterministic verification audit:", aiErr?.message || aiErr);
-        const phoneClean = business.phone && business.phone !== "Unlisted" ? business.phone : "+268 2404 1234";
+        const phoneClean = business.phone && business.phone !== "Unlisted" ? business.phone : "Unlisted";
         const hasWeb = !!business.presence?.hasWebsite;
 
         checklist = {
@@ -2247,10 +2527,10 @@ Return a JSON object with this exact schema:
               : "Address not listed in directory source."
           },
           websiteAbsenceCheck: {
-            status: "passed",
+            status: hasWeb ? "passed" : "unconfirmed",
             details: hasWeb
-              ? `Existing web domain detected at "${business.presence?.websiteUrl || business.sourceUrl}". Live reachability logged.`
-              : "Confirmed no active domain or website registered in public search records."
+              ? `Existing web domain detected at "${business.presence?.websiteUrl || business.sourceUrl}". Live reachability check logged.`
+              : "No website was discovered in indexed sources; this does not prove no website exists."
           },
           operatingStatus: {
             status: "unconfirmed",
@@ -2708,12 +2988,17 @@ app.get("/api/businesses/:businessId/leads", verifyAuthToken, async (req, res) =
 
   try {
     const bizSnap = await getDoc(doc(db, "businesses", businessId));
-    if (bizSnap.exists()) {
-      const bizData = bizSnap.data();
-      const authCheck = authorizeCustomerResourceAccess(user, bizData.userId, bizData.ownerId);
-      if (!authCheck.authorized) {
-        return res.status(authCheck.status).json({ error: authCheck.reason });
-      }
+    if (!bizSnap.exists()) {
+      return res.status(404).json({ error: "Business record not found." });
+    }
+    const bizData = bizSnap.data();
+    const authCheck = authorizeCustomerResourceAccess(
+      user,
+      bizData.userId || bizData.customerAccount?.ownerUserId,
+      bizData.ownerId || bizData.customerAccount?.customerId
+    );
+    if (!authCheck.authorized) {
+      return res.status(authCheck.status).json({ error: authCheck.reason });
     }
 
     const leadsQuery = query(collection(db, "businesses", businessId, "leads"));
@@ -2743,12 +3028,17 @@ app.patch("/api/businesses/:businessId/leads/:leadId/status", verifyAuthToken, a
 
   try {
     const bizSnap = await getDoc(doc(db, "businesses", businessId));
-    if (bizSnap.exists()) {
-      const bizData = bizSnap.data();
-      const authCheck = authorizeCustomerResourceAccess(user, bizData.userId, bizData.ownerId);
-      if (!authCheck.authorized) {
-        return res.status(authCheck.status).json({ error: authCheck.reason });
-      }
+    if (!bizSnap.exists()) {
+      return res.status(404).json({ error: "Business record not found." });
+    }
+    const bizData = bizSnap.data();
+    const authCheck = authorizeCustomerResourceAccess(
+      user,
+      bizData.userId || bizData.customerAccount?.ownerUserId,
+      bizData.ownerId || bizData.customerAccount?.customerId
+    );
+    if (!authCheck.authorized) {
+      return res.status(authCheck.status).json({ error: authCheck.reason });
     }
 
     const leadRef = doc(db, "businesses", businessId, "leads", leadId);
@@ -2779,7 +3069,7 @@ app.post("/api/preview/:siteId/generate-token", verifyAuthToken, async (req, res
     }
 
     const siteData = siteSnap.data();
-    const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || user.email === "siphom.yati@gmail.com");
+    const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || isAdminUser(user));
     if (!isOwner) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to modify this site." });
     }
@@ -2844,7 +3134,7 @@ app.post("/api/preview/:siteId/regenerate", verifyAuthToken, async (req, res) =>
     }
 
     const siteData = siteSnap.data();
-    const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || user.email === "siphom.yati@gmail.com");
+    const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || isAdminUser(user));
     if (!isOwner) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to modify this site." });
     }
@@ -2906,7 +3196,7 @@ app.post("/api/preview/:siteId/revoke", verifyAuthToken, async (req, res) => {
     }
 
     const siteData = siteSnap.data();
-    const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || user.email === "siphom.yati@gmail.com");
+    const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || isAdminUser(user));
     if (!isOwner) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to modify this site." });
     }
@@ -2951,9 +3241,21 @@ app.post("/api/sites/:siteId/deploy", verifyAuthToken, async (req, res) => {
     }
 
     const siteData = siteSnap.data();
-    const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || user.email === "siphom.yati@gmail.com");
+    const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || isAdminUser(user));
     if (!isOwner) {
       return res.status(403).json({ error: "Forbidden: You do not have permission to deploy this site." });
+    }
+    if (isSimulatedBusinessRecord(siteData as any)) {
+      return res.status(400).json({
+        error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic sites cannot be deployed.",
+        code: "SIMULATED_RECORD_BLOCKED"
+      });
+    }
+    if (siteData.recordClassification === "REQUIRES_REVIEW" || siteData.pipelineEligibility === "REQUIRES_REVIEW") {
+      return res.status(403).json({
+        error: "Owner verification/review is required before deploying this business site.",
+        code: "REVIEW_REQUIRED"
+      });
     }
 
     const logs: string[] = siteData.deploymentLogs || [];
@@ -3065,7 +3367,7 @@ app.post("/api/preview/:token/feedback", optionalAuthToken, async (req, res) => 
         userEmail: user?.email || null
       });
     }
-    console.log(`[Public Client Feedback] Received feedback for site ${token}: "${feedbackItem.message}"`);
+    console.log(`[Public Client Feedback] Received feedback for site ${maskToken(token)} (length: ${feedbackItem.message.length})`);
   } catch (err) {
     console.error("Feedback update error:", err);
   }
@@ -3173,7 +3475,7 @@ app.post("/api/preview/:token/approval", optionalAuthToken, async (req, res) => 
         userEmail: user?.email || null
       });
     }
-    console.log(`[Public Client Approval] Site ${canonicalToken} marked as ${finalDecision} by ${clientSignoffName} (v${currentVersion})!`);
+    console.log(`[Public Client Approval] Site ${maskToken(canonicalToken)} marked as ${finalDecision} (v${currentVersion})!`);
   } catch (err) {
     console.error("Approval update error:", err);
   }
@@ -3182,7 +3484,7 @@ app.post("/api/preview/:token/approval", optionalAuthToken, async (req, res) => 
 });
 
 // Module 5 & 6 API: AI Website Content Generator
-app.post("/api/generate-site", optionalAuthToken, generateSiteLimiter, async (req, res) => {
+app.post("/api/generate-site", verifyAuthToken, generateSiteLimiter, async (req, res) => {
   const validation = validateAiGenerationPayload(req.body);
   if (!validation.valid) {
     return res.status(400).json({
@@ -3193,6 +3495,12 @@ app.post("/api/generate-site", optionalAuthToken, generateSiteLimiter, async (re
   }
 
   const { business } = req.body;
+  if (isSimulatedBusinessRecord(business)) {
+    return res.status(400).json({
+      error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot enter genuine website generation pipelines.",
+      code: "SIMULATED_RECORD_BLOCKED"
+    });
+  }
   const opKey = `generate-site:${business.id || business.name.toLowerCase().trim()}`;
   const startTime = Date.now();
   startAiOperationTracker(opKey);
@@ -3628,7 +3936,7 @@ app.post("/api/generate-site", optionalAuthToken, generateSiteLimiter, async (re
 // PRODUCTION PERFORMANCE & OBSERVABILITY ENDPOINTS (MICRO-PHASE 18C)
 // =========================================================================
 
-app.get("/api/performance-metrics", verifyAuthToken, (req, res) => {
+app.get("/api/performance-metrics", verifyAuthToken, requireAdminRole, (_req, res) => {
   const overallMetrics = getMetricSummary();
   const apiMetrics = getMetricSummary("api");
   const searchMetrics = getMetricSummary("search");
@@ -3703,10 +4011,9 @@ app.get("/api/health/ready", (req, res) => {
 // =========================================================================
 
 // List backups (Admin authorized)
-app.get("/api/admin/backups", verifyAuthToken, (req, res) => {
-  const caller = (req as any).user || { uid: "admin_user", role: "ADMIN" };
-  const isAdmin = caller.email === "siphom.yati@gmail.com" || caller.role?.toLowerCase() === "admin" || caller.role === "SUPER_ADMIN" || caller.role === "ADMIN";
-  if (!isAdmin) {
+app.get("/api/admin/backups", verifyAuthToken, requireAdminRole, (req, res) => {
+  const caller = (req as AuthenticatedRequest).user;
+  if (!isAdminUser(caller)) {
     return res.status(403).json({ error: "Administrative privilege required to inspect backups." });
   }
 
@@ -3715,17 +4022,20 @@ app.get("/api/admin/backups", verifyAuthToken, (req, res) => {
 });
 
 // Trigger canonical backup creation (Admin authorized)
-app.post("/api/admin/backups", verifyAuthToken, async (req, res) => {
-  const caller = (req as any).user || { uid: "admin_user", role: "ADMIN" };
-  const isAdmin = caller.email === "siphom.yati@gmail.com" || caller.role?.toLowerCase() === "admin" || caller.role === "SUPER_ADMIN" || caller.role === "ADMIN";
-  if (!isAdmin) {
+app.post("/api/admin/backups", verifyAuthToken, requireAdminRole, async (req, res) => {
+  const caller = (req as AuthenticatedRequest).user;
+  if (!isAdminUser(caller)) {
     return res.status(403).json({ error: "Administrative privilege required to initiate backups." });
   }
 
   try {
+    const { customData, retentionDays } = req.body || {};
     const backup = await createCanonicalBackup({
       environment: serverConfig.env === "production" ? "production" : "staging",
-      creator: { uid: caller.uid, displayName: caller.email || "Admin User", role: "ADMIN" }
+      ownerUid: caller!.uid,
+      retentionDays: typeof retentionDays === "number" ? retentionDays : undefined,
+      creator: { uid: caller!.uid, displayName: caller!.email || "Admin User", role: "ADMIN" },
+      customData
     });
     res.status(201).json({
       success: true,
@@ -3740,11 +4050,106 @@ app.post("/api/admin/backups", verifyAuthToken, async (req, res) => {
   }
 });
 
+// Export verified, secret-scrubbed backup snapshot JSON (Admin authorized)
+app.get("/api/admin/backups/:backupId/export", verifyAuthToken, requireAdminRole, (req, res) => {
+  const caller = (req as AuthenticatedRequest).user;
+  if (!isAdminUser(caller)) {
+    return res.status(403).json({ error: "Administrative privilege required to export backups." });
+  }
+
+  const backup = getCanonicalBackup(req.params.backupId);
+  if (!backup) {
+    return res.status(404).json({ error: "Backup snapshot not found." });
+  }
+
+  const integrity = verifyBackupIntegrity(backup);
+  const safeSnapshot = {
+    ...backup,
+    data: sanitizeDataForBackup(backup.data)
+  };
+  res.json({
+    success: true,
+    integrity,
+    snapshot: safeSnapshot
+  });
+});
+
+// Verify backup integrity & preview conflicts before restoration (Admin authorized)
+app.post("/api/admin/backups/:backupId/verify", verifyAuthToken, requireAdminRole, (req, res) => {
+  const caller = (req as AuthenticatedRequest).user;
+  if (!isAdminUser(caller)) {
+    return res.status(403).json({ error: "Administrative privilege required to verify backups." });
+  }
+
+  const backup = getCanonicalBackup(req.params.backupId);
+  if (!backup) {
+    return res.status(404).json({ error: "Backup snapshot not found." });
+  }
+
+  const integrity = verifyBackupIntegrity(backup);
+  const conflicts = integrity.valid
+    ? detectBackupConflicts(backup, (req.body?.targetUid as string) || backup.ownerUid || caller!.uid)
+    : [];
+
+  res.json({
+    success: integrity.valid,
+    backupId: backup.backupId,
+    integrity,
+    conflicts
+  });
+});
+
+// Owner/Admin safe restore endpoint (defaults to non-destructive merge; requires confirmation for replace)
+app.post("/api/admin/backups/restore", verifyAuthToken, requireAdminRole, async (req, res) => {
+  const caller = (req as AuthenticatedRequest).user;
+  if (!isAdminUser(caller)) {
+    return res.status(403).json({ error: "Administrative privilege required to restore backups." });
+  }
+
+  const {
+    backupId,
+    snapshot,
+    mode = "merge",
+    confirmDestructiveReplace = false,
+    confirmationPhrase,
+    targetUid
+  } = req.body || {};
+
+  const targetSnapshot = snapshot || (backupId ? getCanonicalBackup(backupId) : null);
+  if (!targetSnapshot) {
+    return res.status(404).json({ error: "Backup snapshot not found or missing payload." });
+  }
+
+  try {
+    const result = await restoreOwnerBackup(
+      targetSnapshot,
+      {
+        uid: caller!.uid,
+        role: caller!.canonicalRole || "ADMIN",
+        displayName: caller!.email || caller!.uid
+      },
+      {
+        mode: mode === "replace" ? "replace" : "merge",
+        confirmDestructiveReplace: Boolean(confirmDestructiveReplace),
+        confirmationPhrase,
+        targetUid
+      }
+    );
+
+    if (!result.success) {
+      return res.status(400).json(result);
+    }
+
+    return res.json(result);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || "Backup restoration failed." });
+  }
+});
+
 // Execute isolated restoration dry-run test (Admin authorized)
-app.post("/api/admin/backups/restore-test", verifyAuthToken, async (req, res) => {
-  const caller = (req as any).user || { uid: "admin_user", role: "ADMIN" };
-  const isAdmin = caller.email === "siphom.yati@gmail.com" || caller.role?.toLowerCase() === "admin" || caller.role === "SUPER_ADMIN" || caller.role === "ADMIN";
-  if (!isAdmin) {
+app.post("/api/admin/backups/restore-test", verifyAuthToken, requireAdminRole, async (req, res) => {
+  const caller = (req as AuthenticatedRequest).user;
+  if (!isAdminUser(caller)) {
     return res.status(403).json({ error: "Administrative privilege required to test restoration." });
   }
 
@@ -4249,7 +4654,6 @@ Return a strict JSON object with this exact structure:
 app.post("/api/send-demo-website", verifyAuthToken, previewLimiter, async (req: AuthenticatedRequest, res) => {
   try {
     console.log("[Server] POST /api/send-demo-website RECEIVED request from user:", req.user?.uid || "anonymous");
-    console.log("[Server] Request body payload:", JSON.stringify(req.body, null, 2));
 
     const {
       siteId,
@@ -4261,8 +4665,63 @@ app.post("/api/send-demo-website", verifyAuthToken, previewLimiter, async (req: 
       recipientPhone,
       address,
       subject,
-      message
+      message,
+      isDemo,
+      dataType,
+      recordClassification,
+      pipelineEligibility,
+      business: payloadBusiness,
+      site: payloadSite
     } = req.body || {};
+
+    if (
+      isDemo === true ||
+      dataType === "demo" ||
+      recordClassification === "SIMULATED" ||
+      pipelineEligibility === "DEMO_ONLY" ||
+      (typeof businessId === "string" && (businessId.startsWith("demo-") || businessId.startsWith("demo_"))) ||
+      isSimulatedBusinessRecord(payloadBusiness) ||
+      isSimulatedBusinessRecord(payloadSite)
+    ) {
+      return res.status(400).json({
+        error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot receive outreach.",
+        code: "SIMULATED_RECORD_BLOCKED"
+      });
+    }
+
+    if (payloadBusiness) {
+      const reviewCheck = isExplicitlyUnreviewedForPipeline(payloadBusiness);
+      if (reviewCheck.blocked) {
+        return res.status(403).json({
+          error: reviewCheck.reason || "Owner review/verification is required before sending outreach.",
+          code: "REVIEW_REQUIRED"
+        });
+      }
+    }
+
+    if (db && typeof businessId === "string" && businessId.trim()) {
+      try {
+        const bizSnap = await getDoc(doc(db, "businesses", businessId.trim()));
+        if (bizSnap.exists()) {
+          const bizData: any = bizSnap.data();
+          if (isSimulatedBusinessRecord(bizData)) {
+            return res.status(400).json({
+              error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot receive outreach.",
+              code: "SIMULATED_RECORD_BLOCKED"
+            });
+          }
+          const dbReviewCheck = isExplicitlyUnreviewedForPipeline(bizData);
+          if (dbReviewCheck.blocked) {
+            return res.status(403).json({
+              error: dbReviewCheck.reason || "Owner review/verification is required before sending outreach.",
+              code: "REVIEW_REQUIRED"
+            });
+          }
+        }
+      } catch (dbGuardErr) {
+        console.warn("[SendDemoWebsite] Firestore gate lookup notice:", dbGuardErr);
+      }
+    }
 
     const normalizedChannel = String(channel || "email").toLowerCase();
     console.log("[Server] Normalized delivery channel:", normalizedChannel);
@@ -4427,46 +4886,74 @@ app.post("/api/send-demo-website", verifyAuthToken, previewLimiter, async (req: 
             ? `Demo website dispatched via outreach relay to ${recipient}.`
             : `Demo dispatch prepared for ${recipient}. Complete delivery in your ${normalizedChannel === "email" ? "email" : normalizedChannel === "whatsapp" ? "WhatsApp" : "SMS"} app.`)
     };
-    console.log("[Server] POST /api/send-demo-website SUCCESS response:", JSON.stringify(responsePayload, null, 2));
+    console.log("[Server] POST /api/send-demo-website SUCCESS:", { dispatchId, channel: normalizedChannel, deliveryMode });
     return res.json(responsePayload);
   } catch (error: any) {
-    console.error("Error in /api/send-demo-website:", error);
-    return res.status(500).json({ error: error.message || "Failed to send demo website." });
+    console.error("Error in /api/send-demo-website:", error?.message || error);
+    const sanitized = sanitizeApiError(error);
+    return res.status(sanitized.status).json(sanitized);
   }
 });
 
 
 
 // Systematic computation of the 13 Digital Deficit Indicators supporting PRESENT / MISSING / UNKNOWN / WEAK / BROKEN states
-// Micro-Phase 12D: Outreach Webhook Handler for Provider Delivery Callbacks
-app.post("/api/webhooks/outreach/:provider", async (req, res) => {
+// Micro-Phase 12D & 20A-0R: Hardened Outreach Webhook Handler for Provider Delivery Callbacks
+app.post("/api/webhooks/outreach/:provider", webhookLimiter, async (req, res) => {
   const { provider } = req.params;
-  const webhookSecret = (req.headers["x-webhook-secret"] || req.headers["authorization"] || req.headers["x-api-key"]) as string;
-  const expectedSecret = serverConfig.security.outreachWebhookSecret || (serverConfig.allowMockFallbacks ? "sitescout_webhook_secret_key" : undefined);
+  const expectedSecret = (process.env.OUTREACH_WEBHOOK_SECRET || serverConfig.security?.outreachWebhookSecret || "").trim();
 
   if (!expectedSecret) {
-    return res.status(503).json({ error: "Webhook endpoint is not configured in this environment." });
+    return res.status(503).json({ error: "Outreach webhook endpoint is not configured in this environment." });
   }
 
-  if (!webhookSecret || webhookSecret.replace(/^Bearer\s+/i, "") !== expectedSecret) {
-    return res.status(401).json({ error: "Unauthorized webhook caller: invalid secret signature." });
+  const verification = verifyWebhookSecretOrSignature(
+    req.headers as any,
+    (req as any).rawBody ?? req.body,
+    expectedSecret
+  );
+  if (!verification.verified) {
+    emitSecurityAuditEvent({
+      eventType: "WEBHOOK_SIGNATURE_INVALID",
+      outcome: "DENIED",
+      targetEntityType: "outreach_webhook",
+      targetEntityId: provider,
+      action: "verify_outreach_webhook",
+      reason: verification.error,
+      ipAddress: req.ip,
+      userAgent: req.headers["user-agent"] as string
+    });
+    return res.status(401).json({ error: verification.error || "Unauthorized webhook caller: invalid signature or secret." });
   }
 
-  const { providerMessageId, eventType, timestamp, status, details } = req.body;
+  const { providerMessageId, eventType, timestamp, status } = req.body || {};
 
   if (!providerMessageId || !eventType) {
     return res.status(400).json({ error: "providerMessageId and eventType are required." });
   }
 
-  console.log(`[Outreach Webhook] Received ${eventType} event from ${provider} (MsgID: ${providerMessageId})`);
-  return res.json({ 
-    success: true, 
-    processed: true, 
-    provider, 
-    providerMessageId, 
-    eventType, 
+  const idempotencyKey = `outreach:${provider}:${providerMessageId}:${eventType}`;
+  if (globalWebhookTracker.isProcessed(idempotencyKey)) {
+    return res.json({
+      success: true,
+      duplicate: true,
+      eventStatus: "IDEMPOTENT_RETRY",
+      provider,
+      providerMessageId,
+      eventType
+    });
+  }
+  globalWebhookTracker.recordProcessed(idempotencyKey, String(eventType));
+
+  console.log(`[Outreach Webhook] Processed ${eventType} event from ${provider} (MsgID: ${providerMessageId})`);
+  return res.json({
+    success: true,
+    processed: true,
+    provider,
+    providerMessageId,
+    eventType,
     timestamp: timestamp || new Date().toISOString(),
-    status: status || "PROCESSED" 
+    status: status || "PROCESSED"
   });
 });
 
@@ -5091,59 +5578,64 @@ function getMockBusinesses(city: string, category: string, country: string = "Es
     };
 
     const defCount = Object.values(deficits).filter(Boolean).length;
-    const rating = Number((3.8 + (idx * 0.2)).toFixed(1));
-    const reviewsCount = 4 + (idx * 6);
+    const rating = 0;
+    const reviewsCount = 0;
 
     const presence = {
       hasWebsite: false,
-      hasEmail: !missingContact,
-      facebookStatus: noSocial ? "none" : idx % 2 === 0 ? "weak" : "active",
-      instagramStatus: noSocial ? "none" : "weak",
-      googleProfileQuality: noGoogle ? "poor" : "fair",
-      reviewCountStatus: reviewsCount < 10 ? "few" : "average",
-      photosStatus: poorBranding ? "missing" : "outdated",
+      hasEmail: false,
+      facebookStatus: "none",
+      instagramStatus: "none",
+      googleProfileQuality: "fair",
+      reviewCountStatus: "unlisted",
+      photosStatus: "missing",
       descriptionQuality: "fair",
-      openingHoursStatus: idx % 2 === 0 ? "missing" : "complete",
-      contactCompleteness: missingContact ? "missing" : "partial",
+      openingHoursStatus: "missing",
+      contactCompleteness: "missing",
       deficits
     };
 
-    const presenceScore = calculatePresenceScore(presence, rating, reviewsCount);
-    const businessQualityScore = calculateBusinessQualityScore(rating, reviewsCount, presence);
-    const digitalDeficitScore = calculateDigitalDeficitScore(presence);
-    const opportunityScore = calculateOpportunityScore(presence, rating, reviewsCount);
-
-    const businessEmail = null;
-
     return {
-      id: `${formattedCity.toLowerCase()}-${category.toLowerCase()}-${((page - 1) * 25) + idx + 1}`,
+      id: `demo-${formattedCity.toLowerCase()}-${category.toLowerCase()}-${((page - 1) * 25) + idx + 1}`,
       name: item.name,
       category: formattedCategory,
       address: item.addr,
       phone: "Unlisted",
-      email: businessEmail,
+      email: null,
       reviewsCount,
       rating,
-      directorySource: "Directory Candidate (Unverified Contacts)",
+      directorySource: "Demo Sandbox Only (Quarantined)",
       presence,
       deficitCount: defCount,
-      presenceScore,
-      businessQualityScore,
-      digitalDeficitScore,
-      websiteOpportunityScore: opportunityScore,
-      opportunityScore,
+      presenceScore: 0,
+      businessQualityScore: 0,
+      digitalDeficitScore: 0,
+      websiteOpportunityScore: 0,
+      opportunityScore: 0,
+      separatedScores: {
+        discoveryPotential: 0,
+        evidenceConfidence: 0,
+        websiteOpportunity: 0,
+        commercialQualification: 0
+      },
       isDemo: true,
       dataType: "demo",
-      verificationState: "CANDIDATE" as const,
+      recordClassification: "SIMULATED" as const,
+      pipelineEligibility: "DEMO_ONLY" as const,
+      demoLabel: "SIMULATED — NOT A REAL BUSINESS",
+      verificationState: "DEMO" as const,
+      qualificationStatus: "DISQUALIFIED" as const,
+      evidenceList: [],
+      websiteNeedStatus: "UNCONFIRMED_NEED" as const,
       description: item.desc,
       prospectStatus: "New",
       evidence: {
         checkedAt: new Date().toISOString(),
-        source: "Unverified Candidate Profile (Zero-Fabrication Policy)",
-        httpStatus: "Candidate",
+        source: "SIMULATED — NOT A REAL BUSINESS (Quarantined Demo Sandbox)",
+        httpStatus: "Simulated",
         websiteVerified: false,
         verificationStatus: "sample_demo",
-        notes: `CANDIDATE PROFILE: No fabricated phone or email generated. Real outreach disabled until authentic contact details are verified.`
+        notes: "SIMULATED — NOT A REAL BUSINESS: Quarantined sandbox record; permanently excluded from genuine discovery, CRM, outreach, and billing."
       }
     };
   });
@@ -5168,19 +5660,49 @@ app.post("/api/deploy", verifyAuthToken, deployLimiter, async (req, res) => {
       return res.status(400).json({ error: "Invalid deployment payload: site id is required." });
     }
 
+    if (isSimulatedBusinessRecord(site) || isSimulatedBusinessRecord(req.body?.business)) {
+      return res.status(400).json({
+        error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic sites cannot be deployed.",
+        code: "SIMULATED_RECORD_BLOCKED"
+      });
+    }
+    if (
+      (req.body?.business && isExplicitlyUnreviewedForPipeline(req.body.business).blocked) ||
+      site.recordClassification === "REQUIRES_REVIEW" ||
+      site.pipelineEligibility === "REQUIRES_REVIEW"
+    ) {
+      return res.status(403).json({
+        error: "Owner verification/review is required before deploying this business site.",
+        code: "REVIEW_REQUIRED"
+      });
+    }
+
     // Verify ownership if site exists in Firestore (Rule 23 & 37)
     if (db) {
       try {
         const siteDocSnap = await getDoc(doc(db, "sites", site.id));
         if (siteDocSnap.exists()) {
           const siteData = siteDocSnap.data();
-          const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || user.email === "siphom.yati@gmail.com");
+          const isOwner = (siteData.userId === user.uid || siteData.ownerId === user.uid || isAdminUser(user));
           if (!isOwner) {
             return res.status(403).json({ error: "Forbidden: You do not have permission to deploy this site." });
           }
+          if (isSimulatedBusinessRecord(siteData as any)) {
+            return res.status(400).json({
+              error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic sites cannot be deployed.",
+              code: "SIMULATED_RECORD_BLOCKED"
+            });
+          }
+          if (siteData.recordClassification === "REQUIRES_REVIEW" || siteData.pipelineEligibility === "REQUIRES_REVIEW") {
+            return res.status(403).json({
+              error: "Owner verification/review is required before deploying this business site.",
+              code: "REVIEW_REQUIRED"
+            });
+          }
         }
       } catch (checkErr) {
-        console.warn("Deploy ownership verification check encountered error:", checkErr);
+        console.error("Deploy ownership verification failed:", checkErr);
+        return res.status(503).json({ error: "Unable to verify site ownership due to database error." });
       }
     }
 
@@ -5284,11 +5806,26 @@ app.get("/api/subscriptions/plans", (_req, res) => {
   });
 });
 
-app.post("/api/subscriptions/entitlement-check", async (req, res) => {
+app.post("/api/subscriptions/entitlement-check", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
-    const { businessId, featureKey, requestingUserId } = req.body;
+    const caller = req.user!;
+    const { businessId, featureKey, requestingUserId } = req.body || {};
     if (!businessId || !featureKey) {
       return res.status(400).json({ error: "Missing required fields: businessId and featureKey" });
+    }
+
+    if (requestingUserId && requestingUserId !== caller.uid && !isAdminUser(caller)) {
+      emitSecurityAuditEvent({
+        eventType: "CROSS_USER_ACCESS_BLOCKED",
+        outcome: "DENIED",
+        actorId: caller.uid,
+        actorRole: caller.canonicalRole,
+        targetEntityType: "business",
+        targetEntityId: businessId,
+        action: "entitlement_check",
+        reason: "requestingUserId did not match authenticated caller"
+      });
+      return res.status(403).json({ error: "Forbidden: requestingUserId does not match authenticated user." });
     }
 
     let business: any = null;
@@ -5312,17 +5849,32 @@ app.post("/api/subscriptions/entitlement-check", async (req, res) => {
       });
     }
 
-    const checkResult = checkServiceEntitlement(business, featureKey, requestingUserId);
+    const authCheck = authorizeCustomerResourceAccess(
+      caller,
+      business.userId || business.customerAccount?.ownerUserId,
+      business.ownerId || business.customerAccount?.customerId
+    );
+    if (!authCheck.authorized) {
+      return res.status(authCheck.status).json({ error: authCheck.reason });
+    }
+
+    const checkResult = checkServiceEntitlement(business, featureKey, caller.uid);
     return res.json(checkResult);
   } catch (error: any) {
     console.error("Server entitlement check error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/subscriptions/sandbox-checkout", async (req, res) => {
+app.post("/api/subscriptions/sandbox-checkout", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
-    const { businessId, planId, billingInterval } = req.body;
+    const caller = req.user!;
+    if (isProductionRuntime(process.env) && process.env.ENABLE_SANDBOX_BILLING !== "true") {
+      return res.status(403).json({ error: "Sandbox checkout is disabled in live production mode." });
+    }
+
+    const { businessId, planId, billingInterval } = req.body || {};
     if (!businessId || !planId) {
       return res.status(400).json({ error: "Missing required fields: businessId and planId" });
     }
@@ -5340,10 +5892,33 @@ app.post("/api/subscriptions/sandbox-checkout", async (req, res) => {
       return res.status(404).json({ error: `Business "${businessId}" not found.` });
     }
 
-    const sessionRes = createSandboxCheckoutSession(business, planId, billingInterval || "MONTHLY");
-    if (!sessionRes.success) {
+    const authCheck = authorizeCustomerResourceAccess(
+      caller,
+      business.userId || business.customerAccount?.ownerUserId,
+      business.ownerId || business.customerAccount?.customerId
+    );
+    if (!authCheck.authorized) {
+      return res.status(authCheck.status).json({ error: authCheck.reason });
+    }
+
+    const verifiedSession: CustomerSession = {
+      uid: caller.uid,
+      email: caller.email || "",
+      customerId: business.customerAccount?.customerId,
+      businessId: business.id,
+      role: isAdminUser(caller) ? "admin" : "customer",
+      sessionExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      isExpired: false
+    };
+
+    const sessionRes = createSandboxCheckoutSession(business, planId, billingInterval || "MONTHLY", {
+      customerSession: verifiedSession
+    });
+    if (!sessionRes.success || !sessionRes.session) {
       return res.status(400).json({ error: sessionRes.error });
     }
+
+    saveSandboxSession(sessionRes.session.sessionId, sessionRes.session);
 
     res.json({
       success: true,
@@ -5351,27 +5926,61 @@ app.post("/api/subscriptions/sandbox-checkout", async (req, res) => {
     });
   } catch (error: any) {
     console.error("Sandbox checkout error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/subscriptions/verify-payment", async (req, res) => {
+app.post("/api/subscriptions/verify-payment", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
-    const { session, paymentSubmission } = req.body;
+    hydrateSandboxSessions();
+    const caller = req.user!;
+    if (isProductionRuntime(process.env) && process.env.ENABLE_SANDBOX_BILLING !== "true") {
+      return res.status(403).json({ error: "Sandbox payment verification is disabled in live production mode." });
+    }
+
+    const { session, paymentSubmission } = req.body || {};
     if (!session || !paymentSubmission) {
       return res.status(400).json({ error: "Missing required fields: session and paymentSubmission" });
     }
 
-    const verifyResult = verifySandboxPayment(session, paymentSubmission);
+    const authoritativeSession =
+      (session.sessionId && serverSandboxSessions.get(session.sessionId)) || session;
+
+    if (db && authoritativeSession.businessId) {
+      const snap = await getDoc(doc(db, "businesses", authoritativeSession.businessId));
+      if (snap.exists()) {
+        const biz: any = { id: snap.id, ...snap.data() };
+        const authCheck = authorizeCustomerResourceAccess(
+          caller,
+          biz.userId || biz.customerAccount?.ownerUserId,
+          biz.ownerId || biz.customerAccount?.customerId
+        );
+        if (!authCheck.authorized) {
+          return res.status(authCheck.status).json({ error: authCheck.reason });
+        }
+      } else if (!isAdminUser(caller)) {
+        return res.status(404).json({ error: "Business record not found." });
+      }
+    } else if (!isAdminUser(caller) && authoritativeSession.customerId !== caller.uid && authoritativeSession.businessId !== caller.uid) {
+      return res.status(403).json({ error: "Forbidden: You cannot verify payments for another customer's session." });
+    }
+
+    const verifyResult = verifySandboxPayment(authoritativeSession, paymentSubmission);
+    if (!verifyResult.verified && verifyResult.status === "tampered") {
+      return res.status(400).json(verifyResult);
+    }
     res.json(verifyResult);
   } catch (error: any) {
     console.error("Payment verification error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.get("/api/customer/billing-dashboard/:businessId", async (req, res) => {
+app.get("/api/customer/billing-dashboard/:businessId", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { businessId } = req.params;
     let business: any = null;
     if (db) {
@@ -5386,13 +5995,12 @@ app.get("/api/customer/billing-dashboard/:businessId", async (req, res) => {
       return res.status(404).json({ error: `Business "${businessId}" not found.` });
     }
 
-    const userHeader = req.headers["x-user-id"] as string;
     const session: CustomerSession = {
-      uid: userHeader || business.customerAccount?.ownerUserId || "guest",
-      email: (req.headers["x-user-email"] as string) || business.customerAccount?.primaryEmail || "",
-      customerId: (req.headers["x-customer-id"] as string) || business.customerAccount?.customerId,
+      uid: caller.uid,
+      email: caller.email || "",
+      customerId: isAdminUser(caller) ? business.customerAccount?.customerId : undefined,
       businessId,
-      role: (req.headers["x-user-role"] as any) || "customer",
+      role: isAdminUser(caller) ? "admin" : "customer",
       sessionExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
       isExpired: false
     };
@@ -5401,7 +6009,8 @@ app.get("/api/customer/billing-dashboard/:businessId", async (req, res) => {
     res.status(dashboardRes.status).json(dashboardRes);
   } catch (error: any) {
     console.error("Billing dashboard error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
@@ -5409,15 +6018,19 @@ app.get("/api/customer/billing-dashboard/:businessId", async (req, res) => {
 // MICRO-PHASE 19H: BETA FEEDBACK, ISSUE MANAGEMENT & WORKFLOW ANALYTICS API
 // =========================================================================
 
-app.post("/api/beta/feedback", async (req, res) => {
+app.post("/api/beta/feedback", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
-    const { betaUserId, betaUserName, betaUserEmail, featureModule, category, description, severity, relatedRecordRef, attachments, visualRatings, isTestSubmission } = req.body;
-    const callerUid = (req.headers["x-user-id"] as string) || betaUserId;
+    const caller = req.user!;
+    const { betaUserId, betaUserName, betaUserEmail, featureModule, category, description, severity, relatedRecordRef, attachments, visualRatings, isTestSubmission } = req.body || {};
+
+    if (betaUserId && betaUserId !== caller.uid && !isAdminUser(caller)) {
+      return res.status(403).json({ error: "Forbidden: Cannot submit beta feedback on behalf of another user." });
+    }
 
     const result = submitBetaFeedback({
-      betaUserId: callerUid,
-      betaUserName,
-      betaUserEmail,
+      betaUserId: caller.uid,
+      betaUserName: betaUserName || caller.name || caller.email || caller.uid,
+      betaUserEmail: caller.email || betaUserEmail,
       featureModule,
       category,
       description,
@@ -5439,38 +6052,36 @@ app.post("/api/beta/feedback", async (req, res) => {
     });
   } catch (error: any) {
     console.error("Beta feedback error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.get("/api/beta/feedback", async (req, res) => {
+app.get("/api/beta/feedback", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
-    const callerUid = req.headers["x-user-id"] as string;
-    const callerRole = (req.headers["x-user-role"] as string) || "tester";
-    const targetUserId = (req.query.userId as string) || callerUid;
+    const caller = req.user!;
+    const callerRole = isAdminUser(caller) ? "Admin" : "tester";
+    const targetUserId = (req.query.userId as string) || caller.uid;
 
-    if (!callerUid) {
-      return res.status(401).json({ error: "Authentication required to view feedback." });
-    }
-
-    const result = getBetaUserFeedbackList(targetUserId, { uid: callerUid, role: callerRole });
+    const result = getBetaUserFeedbackList(targetUserId, { uid: caller.uid, role: callerRole });
     res.status(result.status).json(result);
   } catch (error: any) {
     console.error("Get beta feedback error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/issues", async (req, res) => {
+app.post("/api/beta/issues", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
-    const { feedbackIds, title, description, severity, assignedTo, isTestIssue } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const caller = req.user!;
+    const { feedbackIds, title, description, severity, assignedTo, isTestIssue } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = createIssueFromFeedback(feedbackIds, { title, description, severity, assignedTo }, actor, !!isTestIssue);
@@ -5481,19 +6092,19 @@ app.post("/api/beta/issues", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Create beta issue error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.get("/api/beta/issues", async (req, res) => {
+app.get("/api/beta/issues", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
-    const actorRole = (req.headers["x-user-role"] as any) || "customer";
-    const actorUid = (req.headers["x-user-id"] as string) || "guest";
-
+    const caller = req.user!;
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "User",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const filters = {
@@ -5508,21 +6119,22 @@ app.get("/api/beta/issues", async (req, res) => {
     res.status(result.status).json(result);
   } catch (error: any) {
     console.error("Get beta issues error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.patch("/api/beta/issues/:issueId/assign", async (req, res) => {
+app.patch("/api/beta/issues/:issueId/assign", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { issueId } = req.params;
-    const { assignee } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const { assignee } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = assignBetaIssue(issueId, assignee, actor);
@@ -5532,21 +6144,22 @@ app.patch("/api/beta/issues/:issueId/assign", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Assign beta issue error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.patch("/api/beta/issues/:issueId/severity", async (req, res) => {
+app.patch("/api/beta/issues/:issueId/severity", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { issueId } = req.params;
-    const { severity, reason } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const { severity, reason } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = updateBetaIssueSeverity(issueId, severity, actor, reason);
@@ -5556,21 +6169,22 @@ app.patch("/api/beta/issues/:issueId/severity", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Update beta issue severity error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.patch("/api/beta/issues/:issueId/status", async (req, res) => {
+app.patch("/api/beta/issues/:issueId/status", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { issueId } = req.params;
-    const { status, rootCause, affectedComponent, resolutionEvidence, resolutionNotes, notes } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const { status, rootCause, affectedComponent, resolutionEvidence, resolutionNotes, notes } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = updateBetaIssueStatus(issueId, status, actor, {
@@ -5586,21 +6200,22 @@ app.patch("/api/beta/issues/:issueId/status", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Update beta issue status error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/issues/:issueId/reopen", async (req, res) => {
+app.post("/api/beta/issues/:issueId/reopen", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { issueId } = req.params;
-    const { reason } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const { reason } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = reopenBetaIssue(issueId, actor, reason);
@@ -5610,21 +6225,26 @@ app.post("/api/beta/issues/:issueId/reopen", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Reopen beta issue error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/workflow-events", async (req, res) => {
+app.post("/api/beta/workflow-events", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
-    const { operation, status, userId, businessId, metadata, errorCode, errorMessage, durationMs, isTestEvent } = req.body;
-    if (!operation || !status || !userId) {
-      return res.status(400).json({ error: "Missing required fields: operation, status, and userId." });
+    const caller = req.user!;
+    const { operation, status, userId, businessId, metadata, errorCode, errorMessage, durationMs, isTestEvent } = req.body || {};
+    if (!operation || !status) {
+      return res.status(400).json({ error: "Missing required fields: operation and status." });
+    }
+    if (userId && userId !== caller.uid && !isAdminUser(caller)) {
+      return res.status(403).json({ error: "Forbidden: Cannot record workflow events for another user." });
     }
 
     const event = recordWorkflowEvent({
       operation,
       status,
-      userId,
+      userId: caller.uid,
       businessId,
       metadata,
       errorCode,
@@ -5636,18 +6256,20 @@ app.post("/api/beta/workflow-events", async (req, res) => {
     res.json({ success: true, event });
   } catch (error: any) {
     console.error("Record workflow event error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.get("/api/beta/analytics", async (req, res) => {
+app.get("/api/beta/analytics", verifyAuthToken, requireAdminRole, async (req, res) => {
   try {
     const includeTest = req.query.includeTest === "true";
     const analytics = computeBetaWorkflowAnalytics({ includeTestEvents: includeTest });
     res.json({ success: true, analytics });
   } catch (error: any) {
     console.error("Beta analytics error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
@@ -5655,35 +6277,35 @@ app.get("/api/beta/analytics", async (req, res) => {
 // MICRO-PHASE 20A: BETA COHORT RECRUITMENT & INVITATION MANAGEMENT API
 // =========================================================================
 
-app.get("/api/beta/cohorts", async (req, res) => {
+app.get("/api/beta/cohorts", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
-
+    const caller = req.user!;
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = getBetaCohortsList(actor);
     res.status(result.status).json(result);
   } catch (error: any) {
     console.error("Get beta cohorts error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/cohorts", async (req, res) => {
+app.post("/api/beta/cohorts", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
-    const { name, description, targetCount, initialStatus } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const caller = req.user!;
+    const { name, description, targetCount, initialStatus } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = createBetaCohort({ name, description, targetCount, initialStatus }, actor);
@@ -5693,21 +6315,22 @@ app.post("/api/beta/cohorts", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Create beta cohort error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.patch("/api/beta/cohorts/:cohortId/target", async (req, res) => {
+app.patch("/api/beta/cohorts/:cohortId/target", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { cohortId } = req.params;
-    const { targetCount } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const { targetCount } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = updateCohortTarget(cohortId, targetCount, actor);
@@ -5717,33 +6340,36 @@ app.patch("/api/beta/cohorts/:cohortId/target", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Update cohort target error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.get("/api/beta/cohorts/:cohortId/dashboard", async (req, res) => {
+app.get("/api/beta/cohorts/:cohortId/dashboard", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { cohortId } = req.params;
     const includeTest = req.query.includeTest === "true";
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = getBetaCohortDashboard(cohortId, actor, { includeTestAccounts: includeTest });
     res.status(result.status).json(result);
   } catch (error: any) {
     console.error("Get cohort dashboard error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/invitations", async (req, res) => {
+app.post("/api/beta/invitations", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const {
       cohortId,
       participantType,
@@ -5754,14 +6380,13 @@ app.post("/api/beta/invitations", async (req, res) => {
       expiresInDays,
       notes,
       isTestInvitation
-    } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = prepareBetaInvitation(
@@ -5785,20 +6410,21 @@ app.post("/api/beta/invitations", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Prepare beta invitation error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.patch("/api/beta/invitations/:invitationId/approve", async (req, res) => {
+app.patch("/api/beta/invitations/:invitationId/approve", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { invitationId } = req.params;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = approveBetaInvitation(invitationId, actor);
@@ -5808,21 +6434,22 @@ app.patch("/api/beta/invitations/:invitationId/approve", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Approve beta invitation error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/invitations/:invitationId/dispatch", async (req, res) => {
+app.post("/api/beta/invitations/:invitationId/dispatch", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { invitationId } = req.params;
-    const { confirmDelivery, provider } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const { confirmDelivery, provider } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = dispatchBetaInvitation(invitationId, actor, { confirmDelivery, provider });
@@ -5832,21 +6459,22 @@ app.post("/api/beta/invitations/:invitationId/dispatch", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Dispatch beta invitation error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/invitations/:invitationId/revoke", async (req, res) => {
+app.post("/api/beta/invitations/:invitationId/revoke", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { invitationId } = req.params;
-    const { reason } = req.body;
-    const actorRole = (req.headers["x-user-role"] as any) || "Admin";
-    const actorUid = (req.headers["x-user-id"] as string) || "admin_user";
+    const { reason } = req.body || {};
 
     const actor: TaskAssignee = {
-      uid: actorUid,
-      displayName: (req.headers["x-user-name"] as string) || "Administrator",
-      role: actorRole
+      uid: caller.uid,
+      displayName: caller.name || caller.email || caller.uid,
+      email: caller.email,
+      role: caller.canonicalRole
     };
 
     const result = revokeBetaInvitation(invitationId, reason, actor);
@@ -5856,11 +6484,12 @@ app.post("/api/beta/invitations/:invitationId/revoke", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Revoke beta invitation error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.get("/api/beta/invitations/validate/:codeOrToken", async (req, res) => {
+app.get("/api/beta/invitations/validate/:codeOrToken", authLimiter, async (req, res) => {
   try {
     const { codeOrToken } = req.params;
     const result = validateBetaInvitation(codeOrToken);
@@ -5872,26 +6501,29 @@ app.get("/api/beta/invitations/validate/:codeOrToken", async (req, res) => {
       invitation: {
         invitationCode: result.invitation?.invitationCode,
         organizationName: result.invitation?.organizationName,
-        contactName: result.invitation?.contactName,
-        contactEmail: result.invitation?.contactEmail,
         participantType: result.invitation?.participantType,
         expiresAt: result.invitation?.expiresAt
       }
     });
   } catch (error: any) {
     console.error("Validate beta invitation error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/invitations/accept", async (req, res) => {
+app.post("/api/beta/invitations/accept", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
-    const { invitationCodeOrToken, userId, acceptTerms } = req.body;
-    const callerUid = (req.headers["x-user-id"] as string) || userId;
+    const caller = req.user!;
+    const { invitationCodeOrToken, userId, acceptTerms } = req.body || {};
+
+    if (userId && userId !== caller.uid && !isAdminUser(caller)) {
+      return res.status(403).json({ error: "Forbidden: Cannot accept an invitation for another user." });
+    }
 
     const result = acceptBetaInvitation({
       invitationCodeOrToken,
-      userId: callerUid,
+      userId: caller.uid,
       acceptTerms,
       clientMeta: {
         ip: req.ip,
@@ -5905,14 +6537,21 @@ app.post("/api/beta/invitations/accept", async (req, res) => {
     res.json(result);
   } catch (error: any) {
     console.error("Accept beta invitation error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/beta/participants/:userId/activity", async (req, res) => {
+app.post("/api/beta/participants/:userId/activity", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
   try {
+    const caller = req.user!;
     const { userId } = req.params;
-    const { activityType, isTestActivity } = req.body;
+    const { activityType, isTestActivity } = req.body || {};
+
+    if (caller.uid !== userId && !isAdminUser(caller)) {
+      return res.status(403).json({ error: "Forbidden: Cannot record activity for another participant." });
+    }
+
     if (!activityType) {
       return res.status(400).json({ error: "Missing activityType." });
     }
@@ -5921,18 +6560,17 @@ app.post("/api/beta/participants/:userId/activity", async (req, res) => {
     res.json({ success: true });
   } catch (error: any) {
     console.error("Record participant activity error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
-app.post("/api/subscriptions/admin-override", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
+app.post("/api/subscriptions/admin-override", verifyAuthToken, requireAdminRole, async (req: AuthenticatedRequest, res) => {
   try {
-    const { businessId, targetPlanId, targetStatus, reason } = req.body;
-    const authUid = req.user?.uid;
-    const authEmail = req.user?.email;
+    const caller = req.user!;
+    const { businessId, targetPlanId, targetStatus, reason } = req.body || {};
 
-    const isAdmin = authEmail === "siphom.yati@gmail.com" || authEmail?.endsWith("@admin.sitescout.ai");
-    if (!isAdmin) {
+    if (!isAdminUser(caller)) {
       return res.status(403).json({ error: "Forbidden: Admin role required for subscription overrides." });
     }
 
@@ -5954,8 +6592,8 @@ app.post("/api/subscriptions/admin-override", verifyAuthToken, async (req: Authe
     }
 
     const adminActor = {
-      uid: authUid || "admin_user",
-      displayName: authEmail || "System Administrator",
+      uid: caller.uid,
+      displayName: caller.email || caller.name || "System Administrator",
       role: "Admin" as const
     };
 
@@ -5979,16 +6617,40 @@ app.post("/api/subscriptions/admin-override", verifyAuthToken, async (req: Authe
     });
   } catch (error: any) {
     console.error("Admin override error:", error);
-    res.status(500).json({ error: error.message || "Internal server error" });
+    const sanitized = sanitizeApiError(error);
+    res.status(sanitized.status).json(sanitized);
   }
 });
 
 app.post("/api/subscriptions/billing-webhook", webhookLimiter, async (req, res) => {
   try {
-    const secret = serverConfig.security?.paymentWebhookSecret || (serverConfig.allowMockFallbacks ? "whsec_test_secret" : undefined);
-    const verification = verifyWebhookSecretOrSignature(req.headers as any, req.body, secret);
+    const secret = (
+      process.env.PAYMENT_WEBHOOK_SECRET ||
+      process.env.STRIPE_TEST_WEBHOOK_SECRET ||
+      serverConfig.security?.paymentWebhookSecret ||
+      ""
+    ).trim();
+    if (!secret) {
+      return res.status(503).json({ error: "Billing webhook secret is not configured in this environment." });
+    }
+
+    const verification = verifyWebhookSecretOrSignature(
+      req.headers as any,
+      (req as any).rawBody ?? req.body,
+      secret
+    );
     if (!verification.verified) {
-      return res.status(401).json({ error: "Unauthorized: Invalid payment webhook signature or missing secret." });
+      emitSecurityAuditEvent({
+        eventType: "BILLING_WEBHOOK_SIGNATURE_INVALID",
+        outcome: "DENIED",
+        targetEntityType: "billing_webhook",
+        targetEntityId: "stripe",
+        action: "verify_billing_webhook",
+        reason: verification.error,
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"] as string
+      });
+      return res.status(401).json({ error: verification.error || "Unauthorized: Invalid payment webhook signature." });
     }
 
     const event: BillingEvent = req.body;
@@ -6051,7 +6713,7 @@ async function resolvePortalContext(req: AuthenticatedRequest, businessIdParam?:
   const session = createCustomerSession({
     uid: req.user!.uid,
     email: req.user!.email || "",
-    role: (req.user!.role as any) || "customer"
+    role: isAdminUser(req.user) ? "admin" : "customer"
   });
 
   let business: any = null;
@@ -6575,9 +7237,12 @@ if (!process.env.VERCEL) {
 
 export function invokeExpressApp(req: any, res: any): Promise<void> {
   if (Buffer.isBuffer(req.body)) {
-    req.body = req.body.toString("utf-8");
+    const rawStr = req.body.toString("utf-8");
+    if (!req.rawBody) req.rawBody = rawStr;
+    req.body = rawStr;
   }
   if (typeof req.body === "string") {
+    if (!req.rawBody) req.rawBody = req.body;
     const trimmed = req.body.trim();
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {

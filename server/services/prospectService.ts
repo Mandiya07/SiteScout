@@ -71,7 +71,9 @@ export function calculateStructuredOpportunityResult(
   categoryInput?: string,
   phoneInput?: string,
   addressInput?: string,
-  evidenceInput?: any
+  evidenceInput?: any,
+  _extraInput?: any,
+  websiteNeedStatusInput?: string
 ) {
   // Normalize input: could be a full Business object or presence object
   const isFullBiz = businessOrPresence && (businessOrPresence.name || businessOrPresence.businessName || businessOrPresence.presence);
@@ -234,8 +236,49 @@ export function calculateStructuredOpportunityResult(
     (contactabilityScore * contWeight)
   )));
 
+  const explicitWebsiteNeedStatus =
+    websiteNeedStatusInput ||
+    businessOrPresence?.websiteNeedStatus ||
+    (websiteStatus === "UNREACHABLE" || websiteStatus === "WEBSITE_UNREACHABLE" || websiteStatus === "BROKEN"
+      ? "BROKEN_SITE"
+      : hasWebsite && presence?.isAudited
+      ? "AUDITED_LIVE_SITE"
+      : presence?.isAudited && !hasWebsite
+      ? "WEBSITE_CONFIRMED_ABSENT"
+      : "UNCONFIRMED_NEED");
+
+  const hasWebsiteAuditCheck = Boolean(
+    presence?.isAudited ||
+    websiteStatus === "UNREACHABLE" ||
+    websiteStatus === "WEBSITE_UNREACHABLE" ||
+    websiteStatus === "BROKEN" ||
+    explicitWebsiteNeedStatus === "WEBSITE_CONFIRMED_ABSENT" ||
+    explicitWebsiteNeedStatus === "BROKEN_SITE" ||
+    explicitWebsiteNeedStatus === "AUDITED_LIVE_SITE"
+  );
+
+  const hasExplicitAudit = Boolean(hasWebsiteAuditCheck || presence?.lastCheckedAt || evidence?.checkedAt);
+  const websiteOpportunityScore =
+    (!hasWebsite && (!hasWebsiteAuditCheck || explicitWebsiteNeedStatus === "UNCONFIRMED_NEED"))
+      ? Math.min(30, digitalDeficitScore)
+      : digitalDeficitScore;
+  const discoveryPotentialScore = Math.min(99, Math.max(10, Math.round(
+    (businessQualityScore * 0.45) + (commercialFitScore * 0.30) + (contactabilityScore * 0.25)
+  )));
+  const rawCommercialQual = Math.round((totalScore * 0.5) + (confidenceScore * 0.5));
+  const commercialQualificationScore = hasExplicitAudit
+    ? rawCommercialQual
+    : Math.min(45, rawCommercialQual);
+
   return {
     score: totalScore,
+    websiteNeedStatus: explicitWebsiteNeedStatus,
+    separatedScores: {
+      discoveryPotential: discoveryPotentialScore,
+      evidenceConfidence: confidenceScore,
+      websiteOpportunity: Math.min(99, Math.max(0, websiteOpportunityScore)),
+      commercialQualification: Math.min(99, Math.max(0, commercialQualificationScore))
+    },
     scoreComponents: {
       digitalDeficit: {
         score: digitalDeficitScore,

@@ -112,6 +112,38 @@ export type AssociationMethod =
   | "MANUAL"
   | "UNKNOWN";
 
+export type RecordClassification =
+  | "GENUINE"
+  | "REQUIRES_REVIEW"
+  | "SIMULATED";
+
+export type PipelineEligibility =
+  | "ELIGIBLE"
+  | "REQUIRES_REVIEW"
+  | "DEMO_ONLY";
+
+export type SearchOutcomeStatus =
+  | "GENUINE_RESULTS"
+  | "NO_RESULTS"
+  | "PROVIDER_UNAVAILABLE"
+  | "PROVIDER_ERROR"
+  | "SEARCH_INCOMPLETE"
+  | "REQUIRES_VERIFICATION";
+
+export interface ProviderStatusInfo {
+  provider: string;
+  status: "OK" | "EMPTY" | "UNAVAILABLE" | "ERROR" | "RATE_LIMITED" | "SKIPPED";
+  resultCount: number;
+  message?: string;
+}
+
+export interface SeparatedAssessmentScores {
+  discoveryPotential: number;
+  evidenceConfidence: number;
+  websiteOpportunity: number;
+  commercialQualification: number;
+}
+
 export interface BusinessEvidence {
   id: string;
   sourceType: EvidenceSourceType;
@@ -120,6 +152,9 @@ export interface BusinessEvidence {
   sourceName?: string | null;
   sourceId?: string | null;
   retrievedAt?: string | null;
+  lastCheckedAt?: string | null;
+  isStale?: boolean;
+  excerpt?: string | null;
   evidenceText?: string | null;
   supportedFields: string[];
   associationMethod: AssociationMethod;
@@ -131,6 +166,9 @@ export interface EvidenceItem extends Partial<BusinessEvidence> {
   url: string;
   title?: string;
   retrievedAt: string;
+  lastCheckedAt?: string | null;
+  isStale?: boolean;
+  excerpt?: string | null;
   supports: string[];
   associationMethod?: AssociationMethod;
   evidenceText?: string | null;
@@ -148,10 +186,12 @@ export type BusinessVerificationState =
 export type WebsiteStatus =
   | "NONE"
   | "CONFIRMED_NO_WEBSITE"
+  | "WEBSITE_CONFIRMED_ABSENT"
   | "WEBSITE_NOT_DISCOVERED"
   | "LIVE"
   | "WEBSITE_LIVE"
   | "WEBSITE_CONFIRMED"
+  | "WEBSITE_VERIFIED"
   | "BROKEN"
   | "PARKED"
   | "DIRECTORY_ONLY"
@@ -159,6 +199,7 @@ export type WebsiteStatus =
   | "UNKNOWN"
   | "WEBSITE_CANDIDATE"
   | "WEBSITE_UNVERIFIED"
+  | "WEBSITE_REQUIRES_REVIEW"
   | "UNREACHABLE"
   | "WEBSITE_UNREACHABLE"
   | "WEBSITE_ASSOCIATION_UNCONFIRMED"
@@ -2659,6 +2700,7 @@ export interface OpportunityScoreExplanation {
   websiteNeedStatus?: WebsiteNeedStatus;
   assessmentStatus?: OpportunityAssessmentStatus;
   opportunityConfidence?: OpportunityConfidence;
+  separatedScores?: SeparatedAssessmentScores;
   isVerifiedFinding?: boolean;
   verifiedIssues?: string[];
   estimatedIssues?: string[];
@@ -2824,6 +2866,10 @@ export interface TruthField<T = any> {
 export interface BusinessTruthProfile {
   id: string;
   businessId: string;
+  dataOrigin?: "REAL" | "DEMO";
+  recordClassification?: RecordClassification;
+  pipelineEligibility?: PipelineEligibility;
+  demoLabel?: string;
   businessName: TruthField;
   phone: TruthField;
   address: TruthField;
@@ -2835,6 +2881,7 @@ export interface BusinessTruthProfile {
   reviews: TruthField;
   email: TruthField;
   socialLinks: TruthField;
+  description?: TruthField;
   summary: {
     confirmedCount: number;
     unconfirmedCount: number;
@@ -2886,17 +2933,24 @@ export interface Business {
   sourceUrl?: string;
   isDemo?: boolean;
   dataType?: "real" | "demo";
+  recordClassification?: RecordClassification;
+  pipelineEligibility?: PipelineEligibility;
+  demoLabel?: string;
   truthProfile?: BusinessTruthProfile;
   userId?: string;
   ownerId?: string;
   createdAt?: string;
   updatedAt?: string;
   version?: number;
+  saveState?: SaveState;
+  lastSavedAt?: string;
+  syncError?: string;
   salesStage?: CanonicalSalesStage;
-  // Enhanced Tripartite Scoring (Point 43, 44, 45)
+  // Enhanced Tripartite & Separated Scoring (Point 43, 44, 45 + 20A-1)
   businessQualityScore?: number;
   digitalDeficitScore?: number;
   websiteOpportunityScore?: number;
+  separatedScores?: SeparatedAssessmentScores;
   websiteNeedStatus?: WebsiteNeedStatus;
   assessmentStatus?: OpportunityAssessmentStatus;
   opportunityConfidence?: OpportunityConfidence;
@@ -3204,10 +3258,14 @@ export interface GeneratedSite {
   salesStatus?: SalesStatus;
   salesStage?: CanonicalSalesStage;
   tags?: string[];
+  userId?: string;
   ownerId?: string;
   previewToken?: string;
   createdAt?: string;
   updatedAt?: string;
+  saveState?: SaveState;
+  lastSavedAt?: string;
+  syncError?: string;
   businessName: string;
   phone: string;
   email?: string;
@@ -3249,6 +3307,9 @@ export interface GeneratedSite {
   logoIcon?: string;
   clientFeedback?: { message: string; timestamp: string; status: string; }[];
   isUserSupplied?: boolean;
+  recordClassification?: RecordClassification;
+  pipelineEligibility?: PipelineEligibility;
+  demoLabel?: string;
   clientApproved?: boolean;
   clientApprovedBy?: string;
   clientApprovedAt?: string;
@@ -3425,3 +3486,60 @@ export interface CapturedLead {
   ipHash?: string;
 }
 
+export type SaveState =
+  | "UNSAVED"
+  | "SAVING"
+  | "SAVED"
+  | "SAVE_FAILED"
+  | "SYNC_PENDING"
+  | "SYNC_FAILED";
+
+export interface PersistenceSaveResult<T = any> {
+  success: boolean;
+  saveState: SaveState;
+  persistedToFirestore: boolean;
+  persistedLocally: boolean;
+  queuedForSync: boolean;
+  lastSavedAt?: string;
+  error?: string;
+  concurrencyConflict?: boolean;
+  remoteVersion?: number;
+  remoteUpdatedAt?: string;
+  data?: T;
+}
+
+export type SyncEntityType =
+  | "business"
+  | "site"
+  | "proposal"
+  | "crm_activity"
+  | "crm_note"
+  | "crm_followup"
+  | "task"
+  | "sequence_enrollment"
+  | "user_preferences"
+  | "backup";
+
+export interface PendingSyncItem {
+  id: string;
+  entityType: SyncEntityType;
+  entityId: string;
+  ownerUid: string;
+  operation: "upsert" | "delete";
+  payload: any;
+  createdAt: string;
+  updatedAt: string;
+  attempts: number;
+  lastError?: string;
+  status: "SYNC_PENDING" | "SYNC_FAILED";
+}
+
+export interface UserAppPreferences {
+  ownerUid: string;
+  darkMode?: boolean;
+  hasSeenOnboarding?: boolean;
+  defaultCountry?: string;
+  defaultCity?: string;
+  updatedAt: string;
+  version?: number;
+}

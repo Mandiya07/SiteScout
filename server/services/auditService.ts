@@ -696,7 +696,7 @@ export function normalizeCanonicalWebsiteStatus(
 ): "WEBSITE_CONFIRMED" | "WEBSITE_NOT_DISCOVERED" | "WEBSITE_UNREACHABLE" | "WEBSITE_UNVERIFIED" {
   if (!status) return "WEBSITE_NOT_DISCOVERED";
   const s = status.trim().toUpperCase();
-  if (s === "WEBSITE_CONFIRMED" || s === "LIVE" || s === "WEBSITE_LIVE") {
+  if (s === "WEBSITE_CONFIRMED" || s === "WEBSITE_VERIFIED" || s === "LIVE" || s === "WEBSITE_LIVE") {
     return "WEBSITE_CONFIRMED";
   }
   if (
@@ -711,12 +711,55 @@ export function normalizeCanonicalWebsiteStatus(
     s === "WEBSITE_NOT_DISCOVERED" ||
     s === "NONE" ||
     s === "CONFIRMED_NO_WEBSITE" ||
+    s === "WEBSITE_CONFIRMED_ABSENT" ||
     s === "DIRECTORY_ONLY" ||
     s === "SOCIAL_ONLY"
   ) {
     return "WEBSITE_NOT_DISCOVERED";
   }
   return "WEBSITE_UNVERIFIED";
+}
+
+export type CanonicalWebsiteStatus20A1 =
+  | "WEBSITE_VERIFIED"
+  | "WEBSITE_NOT_DISCOVERED"
+  | "WEBSITE_UNREACHABLE"
+  | "WEBSITE_REQUIRES_REVIEW"
+  | "WEBSITE_CONFIRMED_ABSENT";
+
+export function classifyCanonicalWebsiteStatus20A1(
+  status?: string | null,
+  options?: { isAudited?: boolean; hasCandidateUrl?: boolean }
+): CanonicalWebsiteStatus20A1 {
+  if (!status) {
+    return options?.hasCandidateUrl ? "WEBSITE_REQUIRES_REVIEW" : "WEBSITE_NOT_DISCOVERED";
+  }
+  const s = status.trim().toUpperCase();
+  if (s === "WEBSITE_CONFIRMED_ABSENT" || s === "CONFIRMED_NO_WEBSITE") {
+    return "WEBSITE_CONFIRMED_ABSENT";
+  }
+  if (s === "WEBSITE_VERIFIED" || s === "WEBSITE_CONFIRMED" || s === "LIVE" || s === "WEBSITE_LIVE") {
+    if (options?.isAudited === false) return "WEBSITE_REQUIRES_REVIEW";
+    return "WEBSITE_VERIFIED";
+  }
+  if (s === "WEBSITE_UNREACHABLE" || s === "UNREACHABLE" || s === "BROKEN" || s === "ERROR") {
+    return "WEBSITE_UNREACHABLE";
+  }
+  if (
+    s === "WEBSITE_REQUIRES_REVIEW" ||
+    s === "WEBSITE_CANDIDATE" ||
+    s === "WEBSITE_UNVERIFIED" ||
+    s === "WEBSITE_ASSOCIATION_UNCONFIRMED" ||
+    s === "REDIRECT" ||
+    s === "PARKED" ||
+    s === "UNKNOWN"
+  ) {
+    return "WEBSITE_REQUIRES_REVIEW";
+  }
+  if (s === "WEBSITE_NOT_DISCOVERED" || s === "NONE" || s === "DIRECTORY_ONLY" || s === "SOCIAL_ONLY") {
+    return options?.isAudited ? "WEBSITE_CONFIRMED_ABSENT" : "WEBSITE_NOT_DISCOVERED";
+  }
+  return "WEBSITE_REQUIRES_REVIEW";
 }
 
 /**

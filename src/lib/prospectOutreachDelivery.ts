@@ -14,6 +14,7 @@ import {
 import { buildProspectContactProfile } from "./prospectContactValidation";
 import { scanDraftTruthfulness } from "./prospectOutreachDrafting";
 import { createCanonicalCommunicationRecord } from "./prospectCommunicationHistory";
+import { isSimulatedBusinessRecord, isExplicitlyUnreviewedForPipeline } from "./businessTruth";
 
 /**
  * MICRO-PHASE 12C: OUTREACH APPROVAL, SCHEDULING, AND DELIVERY READINESS
@@ -101,6 +102,16 @@ export function validatePreflightDelivery(
   const blockers: string[] = [];
   const warnings: string[] = [];
   let recipientAddress: string | undefined = draft.recipientTarget;
+
+  // 0. Simulated / Unreviewed Discovery Quarantine (20A-1)
+  if (isSimulatedBusinessRecord(business)) {
+    blockers.push("SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot receive outreach.");
+  } else {
+    const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+    if (pipelineCheck.blocked) {
+      blockers.push(pipelineCheck.reason || "Business requires owner verification/review before outreach.");
+    }
+  }
 
   // 1. Check User Role Authorization
   if (actor && actor.role && !isUserAuthorizedForOutreach(actor.role)) {
@@ -239,6 +250,13 @@ export function approveOutreachDraft(
   actor: { uid: string; displayName?: string; role?: string },
   approvalReason?: string
 ): { success: boolean; business: Business; draft?: OutreachDraft; error?: string } {
+  if (isSimulatedBusinessRecord(business)) {
+    return { success: false, business, error: "SIMULATED — NOT A REAL BUSINESS: Cannot approve outreach for simulated/demo records." };
+  }
+  const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+  if (pipelineCheck.blocked) {
+    return { success: false, business, error: pipelineCheck.reason || "Business requires owner verification/review before outreach approval." };
+  }
   if (!actor || !actor.uid) {
     return { success: false, business, error: "Approver UID is required." };
   }
@@ -758,6 +776,10 @@ export function deliverOutreachMessage(
   error?: string;
   protocolUrl?: string;
 } {
+  if (isSimulatedBusinessRecord(business)) {
+    return { success: false, business, error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot receive outreach." };
+  }
+
   const existingDrafts = business.outreachDrafts || [];
   const targetDraft = existingDrafts.find(d => d.id === draftId);
 

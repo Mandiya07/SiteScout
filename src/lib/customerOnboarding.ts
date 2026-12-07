@@ -10,6 +10,7 @@ import {
 import { isUserAuthorizedForTask } from "./prospectFollowUpTasks";
 import { saveBusinessRecord } from "./businessPersistence";
 import { addBusinessActivity } from "./prospectCrm";
+import { isSimulatedBusinessRecord, isExplicitlyUnreviewedForPipeline } from "./businessTruth";
 
 /**
  * MICRO-PHASE 14B: CUSTOMER ONBOARDING AND HANDOFF AFTER DEAL CLOSURE
@@ -130,6 +131,23 @@ export async function initiateCustomerOnboarding(
   isDuplicate?: boolean;
   error?: string;
 }> {
+  // 0. Simulated / Unreviewed Pipeline Quarantine
+  if (isSimulatedBusinessRecord(business)) {
+    return {
+      success: false,
+      business,
+      error: "SIMULATED — NOT A REAL BUSINESS: Cannot initiate customer onboarding for simulated/demo records."
+    };
+  }
+  const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+  if (pipelineCheck.blocked) {
+    return {
+      success: false,
+      business,
+      error: pipelineCheck.reason || "Business requires owner verification/review before initiating customer onboarding."
+    };
+  }
+
   // 1. Role Authorization Check
   if (actor.role && !isUserAuthorizedForTask(actor.role)) {
     return {

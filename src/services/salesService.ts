@@ -1,4 +1,5 @@
 import { GeneratedSite, Prospect } from "../types";
+import { getAuthHeader } from "../lib/firebase";
 
 /**
  * Client Service for Grounded Sales Pitch and Email Generation
@@ -20,13 +21,16 @@ export interface SalesCopyResponse {
   proposalDraft: string;
 }
 
-export async function generateSalesCopyApi(params: SalesCopyRequest): Promise<SalesCopyResponse> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
+async function buildSalesHeaders(idToken?: string): Promise<Record<string, string>> {
+  const authHeaders = idToken ? { Authorization: `Bearer ${idToken}` } : await getAuthHeader();
+  return {
+    "Content-Type": "application/json",
+    ...authHeaders
   };
-  if (params.idToken) {
-    headers["Authorization"] = `Bearer ${params.idToken}`;
-  }
+}
+
+export async function generateSalesCopyApi(params: SalesCopyRequest): Promise<SalesCopyResponse> {
+  const headers = await buildSalesHeaders(params.idToken);
 
   const res = await fetch("/api/generate-sales-copy", {
     method: "POST",
@@ -52,12 +56,7 @@ export async function draftEmailApi(params: {
   userNotes?: string;
   idToken?: string;
 }): Promise<{ subject: string; body: string }> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
-  };
-  if (params.idToken) {
-    headers["Authorization"] = `Bearer ${params.idToken}`;
-  }
+  const headers = await buildSalesHeaders(params.idToken);
 
   const res = await fetch("/api/draft-email", {
     method: "POST",

@@ -3,6 +3,8 @@ import {
   auth, 
   googleProvider, 
   signInWithPopup, 
+  signInWithRedirect,
+  getRedirectResult,
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword, 
   sendPasswordResetEmail,
@@ -37,15 +39,38 @@ export default function Auth() {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
   const [isPopupBlocked, setIsPopupBlocked] = useState(false);
+  const [showRedirectFallback, setShowRedirectFallback] = useState(false);
   const [isInIframe, setIsInIframe] = useState(false);
 
   useEffect(() => {
+    let inFrame = false;
     try {
       if (typeof window !== 'undefined' && window.self !== window.top) {
-        setIsInIframe(true);
+        inFrame = true;
       }
     } catch (e) {
-      setIsInIframe(true);
+      inFrame = true;
+    }
+    setIsInIframe(inFrame);
+
+    if (!inFrame) {
+      getRedirectResult(auth)
+        .then(async (result) => {
+          if (result?.user) {
+            const userRef = doc(db, 'users', result.user.uid);
+            await setDoc(userRef, {
+              email: result.user.email,
+              displayName: result.user.displayName,
+              role: 'user',
+              updatedAt: serverTimestamp()
+            }, { merge: true });
+          }
+        })
+        .catch((err: any) => {
+          if (err?.code && err.code !== 'auth/null-user') {
+            setError(err.message || 'Google redirect sign-in could not be completed.');
+          }
+        });
     }
   }, []);
 
@@ -53,30 +78,61 @@ export default function Auth() {
     try {
       setLoading(true);
       setError('');
+      setMessage('');
       setIsPopupBlocked(false);
+      setShowRedirectFallback(false);
+
       const result = await signInWithPopup(auth, googleProvider);
-      
-      // Ensure user document exists
       const userRef = doc(db, 'users', result.user.uid);
       await setDoc(userRef, {
         email: result.user.email,
         displayName: result.user.displayName,
-        role: 'user', // Default role
+        role: 'user',
         updatedAt: serverTimestamp()
       }, { merge: true });
-      
     } catch (err: any) {
-      if (err.code === 'auth/popup-closed-by-user') {
-        setError('');
-        setMessage('Sign-in cancelled. You can try again when you are ready.');
-      } else if (err.code === 'auth/popup-blocked' || (err.message && err.message.toLowerCase().includes('popup-blocked'))) {
+      const code = err?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        if (isInIframe) {
+          setIsPopupBlocked(true);
+          setError('');
+          setMessage('Google Sign-In cannot complete inside this embedded preview window. Click "Open in New Tab to Sign In" above, or sign in with Email & Password below.');
+        } else {
+          setShowRedirectFallback(true);
+          setError('');
+          setMessage('Google sign-in popup closed before completing. Try Google sign-in again, use Redirect Sign-In below, or sign in with Email & Password.');
+        }
+      } else if (code === 'auth/popup-blocked' || (err?.message && err.message.toLowerCase().includes('popup-blocked'))) {
         setIsPopupBlocked(true);
+        if (!isInIframe) {
+          setShowRedirectFallback(true);
+        }
         setError('Pop-up blocked! Your web browser blocked the Google authentication pop-up window.');
         setMessage('');
+      } else if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setError(`Domain "${host}" is not authorized for Google Sign-In in Firebase Authentication. Add it in Firebase Console → Authentication → Settings → Authorized domains, or sign in with Email & Password.`);
       } else {
-        setError(err.message || 'An error occurred during sign in.');
+        setError(err?.message || 'An error occurred during sign in.');
       }
     } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleGoogleRedirectSignIn = async () => {
+    if (isInIframe) {
+      setIsPopupBlocked(true);
+      setMessage('Redirect sign-in cannot run inside an embedded frame. Please click "Open in New Tab to Sign In" above.');
+      return;
+    }
+    try {
+      setLoading(true);
+      setError('');
+      setMessage('');
+      await signInWithRedirect(auth, googleProvider);
+    } catch (err: any) {
+      setError(err?.message || 'Could not start Google redirect sign-in.');
       setLoading(false);
     }
   };
@@ -115,15 +171,18 @@ export default function Auth() {
           createdAt: serverTimestamp()
         });
 
-        // Link beta invitation if provided
+        // Link beta invitation if provided (using verified Firebase ID token)
         if (invitationCode.trim()) {
           try {
+            const idToken = await result.user.getIdToken();
             await fetch("/api/beta/invitations/accept", {
               method: "POST",
-              headers: { "Content-Type": "application/json", "x-user-id": result.user.uid },
+              headers: {
+                "Content-Type": "application/json",
+                "Authorization": `Bearer ${idToken}`
+              },
               body: JSON.stringify({
                 invitationCodeOrToken: invitationCode.trim(),
-                userId: result.user.uid,
                 acceptTerms: acceptBetaTerms
               })
             });
@@ -192,16 +251,7 @@ export default function Auth() {
               </div>
             </div>
 
-            <div className="grid gap-2 sm:grid-cols-2 pt-1">
-              <button
-                type="button"
-                onClick={() => loginAsPreviewAdmin()}
-                className="flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-xs transition-colors cursor-pointer"
-              >
-                <Sparkles className="h-4 w-4" />
-                <span>Sign in as Sipho M.</span>
-              </button>
-
+            <div className="pt-1">
               <a
                 href={typeof window !== 'undefined' ? window.location.href : '#'}
                 target="_blank"
@@ -209,12 +259,12 @@ export default function Auth() {
                 className="flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs border border-amber-300 dark:border-slate-700 shadow-xs transition-colors"
               >
                 <ExternalLink className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                <span>Open in New Tab</span>
+                <span>Open in New Tab to Sign In</span>
               </a>
             </div>
 
             <p className="text-[10px] text-amber-700 dark:text-amber-400/80">
-              Tip: In a dedicated browser tab, Google authentication pop-ups work normally without iframe restrictions.
+              In a dedicated browser tab, Google and email authentication work normally without iframe pop-up restrictions.
             </p>
           </div>
         )}
@@ -390,8 +440,9 @@ export default function Auth() {
             </div>
           </div>
 
-          <div className="mt-6">
+          <div className="mt-6 space-y-2.5">
             <button
+              type="button"
               onClick={handleGoogleSignIn}
               disabled={loading}
               className="flex w-full items-center justify-center gap-3 rounded-md bg-white px-3 py-2.5 text-sm font-semibold text-slate-900 shadow-sm ring-1 ring-inset ring-slate-300 hover:bg-slate-50 focus-visible:ring-transparent dark:bg-slate-800 dark:text-white dark:ring-slate-700 dark:hover:bg-slate-700 disabled:opacity-70 disabled:cursor-not-allowed"
@@ -417,21 +468,32 @@ export default function Auth() {
               </svg>
               <span className="text-sm font-semibold leading-6">Google</span>
             </button>
+
+            {showRedirectFallback && !isInIframe && (
+              <button
+                type="button"
+                onClick={handleGoogleRedirectSignIn}
+                disabled={loading}
+                className="flex w-full items-center justify-center gap-2 rounded-md bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-700 disabled:opacity-70"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>Try Google Redirect Sign-In Instead</span>
+              </button>
+            )}
           </div>
 
-          <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 text-center space-y-2">
-            <button
-              type="button"
-              onClick={() => loginAsPreviewAdmin()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 dark:bg-amber-950/40 dark:hover:bg-amber-900/50 dark:text-amber-300 dark:border-amber-900/50 transition-colors cursor-pointer w-full justify-center"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-              <span>One-Click Sign In as Sipho M. (Super Admin)</span>
-            </button>
-            <p className="text-[10px] text-slate-400">
-              Instant access for review and testing without pop-up permissions
-            </p>
-          </div>
+          {import.meta.env.DEV && import.meta.env.VITE_ENABLE_DEV_PREVIEW_AUTH === 'true' && (
+            <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 text-center space-y-2">
+              <button
+                type="button"
+                onClick={() => loginAsPreviewAdmin()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 dark:bg-amber-950/40 dark:hover:bg-amber-900/50 dark:text-amber-300 dark:border-amber-900/50 transition-colors cursor-pointer w-full justify-center"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-amber-500" />
+                <span>Local Dev Preview UI Only</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <p className="mt-8 text-center text-sm text-slate-600 dark:text-slate-400">

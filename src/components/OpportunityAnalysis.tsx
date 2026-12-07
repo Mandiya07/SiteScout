@@ -655,6 +655,25 @@ export default function OpportunityAnalysis({
                   {business.address}
                 </span>
               </div>
+              {business.truthProfile?.description && (
+                <div className="flex items-center justify-between text-xs pt-1">
+                  <span className="text-slate-500 dark:text-slate-400 font-medium">Description Provenance</span>
+                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                    business.truthProfile.description.level === "VERIFIED"
+                      ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+                      : business.truthProfile.description.level === "BUSINESS_SUPPLIED"
+                      ? "bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300"
+                      : "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"
+                  }`}>
+                    {business.truthProfile.description.level}
+                  </span>
+                </div>
+              )}
+              {!business.presence?.hasWebsite && (
+                <div className="mt-2 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
+                  No website was discovered in indexed sources; this is not proof that no website exists.
+                </div>
+              )}
               {(() => {
                 const socialEntries = formatSocialProfilesList(getSocialProfilesForBusiness(business));
                 if (socialEntries.length === 0) return null;

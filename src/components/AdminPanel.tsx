@@ -1,10 +1,12 @@
-import React, { useState, FormEvent, useMemo } from "react";
+import React, { useState, useEffect, FormEvent, useMemo } from "react";
 import { 
   Settings, Terminal, BarChart3, AlertCircle, ShieldAlert, Sparkles, 
   Trash2, Plus, Check, Info, FileText, Send, BellRing, Database, 
-  Users, CreditCard, Layers, Briefcase, Activity, ShieldCheck, Lock, UserX, UserCheck, Eye
+  Users, CreditCard, Layers, Briefcase, Activity, ShieldCheck, Lock, UserX, UserCheck, Eye,
+  HardDrive, Download, Upload, RotateCcw, RefreshCw, CheckCircle2
 } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
+import { authedFetch } from "../lib/firebase";
 import { 
   getStaffDirectory, 
   verifyOperatorIdentity, 
@@ -51,7 +53,7 @@ interface AdminPanelProps {
 export default function AdminPanel({ sites = [] }: AdminPanelProps) {
   const { user: authUser } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<"users" | "ai_usage" | "searches" | "websites" | "errors" | "audits" | "config" | "beta_issues" | "cohort">("users");
+  const [activeTab, setActiveTab] = useState<"users" | "ai_usage" | "searches" | "websites" | "errors" | "audits" | "config" | "backups" | "beta_issues" | "cohort">("users");
 
   // Verify Current Operator Identity Server/Domain Side
   const identity = useMemo(() => {
@@ -68,6 +70,16 @@ export default function AdminPanel({ sites = [] }: AdminPanelProps) {
   const [auditOutcomeFilter, setAuditOutcomeFilter] = useState<string>("ALL");
   const [roleChangeFeedback, setRoleChangeFeedback] = useState<string | null>(null);
 
+  // Backup & Recovery console state
+  const [backupsList, setBackupsList] = useState<any[]>([]);
+  const [backupLoading, setBackupLoading] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
+  const [selectedBackupId, setSelectedBackupId] = useState<string | null>(null);
+  const [backupVerifyResult, setBackupVerifyResult] = useState<any | null>(null);
+  const [restoreMode, setRestoreMode] = useState<"merge" | "replace">("merge");
+  const [confirmReplacePhrase, setConfirmReplacePhrase] = useState<string>("");
+  const [uploadedSnapshot, setUploadedSnapshot] = useState<any | null>(null);
+
   // Impersonation state
   const [impersonatingUser, setImpersonatingUser] = useState<UserItem | null>(null);
   const [impersonationReason, setImpersonationReason] = useState("");
@@ -81,6 +93,174 @@ export default function AdminPanel({ sites = [] }: AdminPanelProps) {
     setStaffList(getStaffDirectory());
     setAuditLogs(getPrivilegedAuditLogs());
     setCanonicalLogs(getCanonicalAuditLogs());
+  };
+
+  const loadBackups = async () => {
+    setBackupLoading(true);
+    try {
+      const res = await authedFetch("/api/admin/backups");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Failed to load backups");
+      setBackupsList(Array.isArray(data.backups) ? data.backups : []);
+    } catch (err: any) {
+      setBackupFeedback({ type: "error", text: err?.message || "Unable to fetch backup inventory." });
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === "backups") {
+      loadBackups();
+    }
+  }, [activeTab]);
+
+  const handleCreateBackup = async () => {
+    setBackupLoading(true);
+    setBackupFeedback(null);
+    try {
+      const res = await authedFetch("/api/admin/backups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Failed to create backup snapshot");
+      setBackupFeedback({
+        type: "success",
+        text: `Snapshot ${data.backupId} created & verified (SHA-256: ${String(data.checksumSha256 || "").slice(0, 12)}...).`
+      });
+      await loadBackups();
+    } catch (err: any) {
+      setBackupFeedback({ type: "error", text: err?.message || "Backup creation failed." });
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  const handleExportBackup = async (backupId: string) => {
+    setBackupFeedback(null);
+    try {
+      const res = await authedFetch(`/api/admin/backups/${encodeURIComponent(backupId)}/export`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Export failed");
+      const blob = new Blob([JSON.stringify(data.snapshot, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${backupId}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setBackupFeedback({ type: "success", text: `Exported secret-scrubbed backup ${backupId}.json.` });
+    } catch (err: any) {
+      setBackupFeedback({ type: "error", text: err?.message || "Failed to export backup." });
+    }
+  };
+
+  const handleVerifyBackup = async (backupId: string) => {
+    setBackupLoading(true);
+    setBackupFeedback(null);
+    try {
+      const res = await authedFetch(`/api/admin/backups/${encodeURIComponent(backupId)}/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify({})
+      });
+      const data = await res.json();
+      setSelectedBackupId(backupId);
+      setBackupVerifyResult(data);
+      if (data.integrity?.valid) {
+        setBackupFeedback({
+          type: "info",
+          text: `Integrity verified for ${backupId}. Conflicts detected: ${Array.isArray(data.conflicts) ? data.conflicts.length : 0}.`
+        });
+      } else {
+        setBackupFeedback({
+          type: "error",
+          text: `Integrity verification FAILED for ${backupId}: ${(data.integrity?.errors || []).join("; ")}`
+        });
+      }
+    } catch (err: any) {
+      setBackupFeedback({ type: "error", text: err?.message || "Verification request failed." });
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  const handleRestoreBackup = async (backupId?: string) => {
+    if (restoreMode === "replace" && confirmReplacePhrase.trim() !== "CONFIRM_RESTORE_REPLACE") {
+      setBackupFeedback({
+        type: "error",
+        text: 'Destructive replace mode requires typing "CONFIRM_RESTORE_REPLACE" in the confirmation box.'
+      });
+      return;
+    }
+    setBackupLoading(true);
+    setBackupFeedback(null);
+    try {
+      const res = await authedFetch("/api/admin/backups/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify({
+          ...(backupId ? { backupId } : {}),
+          ...(uploadedSnapshot ? { snapshot: uploadedSnapshot } : {}),
+          mode: restoreMode,
+          confirmDestructiveReplace: restoreMode === "replace",
+          confirmationPhrase: restoreMode === "replace" ? confirmReplacePhrase.trim() : undefined
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Restore failed");
+      setConfirmReplacePhrase("");
+      setUploadedSnapshot(null);
+      setBackupFeedback({
+        type: "success",
+        text: `Restore (${data.mode}) completed cleanly. Pre-restore safety snapshot: ${data.preRestoreBackupId || "created"}.`
+      });
+      await loadBackups();
+    } catch (err: any) {
+      setBackupFeedback({ type: "error", text: err?.message || "Restore operation aborted." });
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  const handleRunRestoreTest = async (backupId?: string) => {
+    setBackupLoading(true);
+    setBackupFeedback(null);
+    try {
+      const res = await authedFetch("/api/admin/backups/restore-test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
+        body: JSON.stringify(backupId ? { backupId } : {})
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || "Isolated restore drill failed");
+      setBackupFeedback({
+        type: "success",
+        text: `Isolated restore drill passed in ${data.durationMs}ms (live data untouched).`
+      });
+    } catch (err: any) {
+      setBackupFeedback({ type: "error", text: err?.message || "Isolated restore test failed." });
+    } finally {
+      setBackupLoading(false);
+    }
+  };
+
+  const handleUploadBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      setUploadedSnapshot(parsed);
+      setBackupFeedback({
+        type: "info",
+        text: `Loaded backup file "${file.name}" (${parsed.backupId || "custom snapshot"}). Choose Merge or Replace to restore.`
+      });
+    } catch {
+      setBackupFeedback({ type: "error", text: "Invalid JSON backup file. Upload aborted." });
+    }
   };
 
   const handleStartImpersonation = async () => {
@@ -288,6 +468,7 @@ export default function AdminPanel({ sites = [] }: AdminPanelProps) {
     { id: "ai_usage", label: "AI Usage", icon: Sparkles, perm: "VIEW_SYSTEM_HEALTH" },
     { id: "searches", label: "Business Searches", icon: BarChart3, perm: "VIEW_CRM" },
     { id: "websites", label: "Generated Websites", icon: Layers, perm: "VIEW_PROJECTS" },
+    { id: "backups", label: "Backup & Recovery", icon: HardDrive, perm: "VIEW_SYSTEM_HEALTH" },
     { id: "beta_issues", label: "Beta Feedback & Issues", icon: AlertCircle, perm: "VIEW_SYSTEM_HEALTH" },
     { id: "cohort", label: "Beta Cohort (10-25)", icon: Users, perm: "VIEW_STAFF_ACCOUNTS" },
     { id: "config", label: "App Config & Secrets", icon: Lock, perm: "VIEW_SYSTEM_HEALTH" },
@@ -967,6 +1148,184 @@ export default function AdminPanel({ sites = [] }: AdminPanelProps) {
                     </div>
                   </div>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {activeTab === "backups" && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900 space-y-6">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <HardDrive className="h-5 w-5 text-blue-600" /> Owner Backup &amp; Recovery Vault
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Secret-scrubbed SHA-256 verified snapshots covering prospects, CRM, websites, proposals, billing, and preferences.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCreateBackup}
+                    disabled={backupLoading}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+                  >
+                    <Database className="h-3.5 w-3.5" /> Create Backup Snapshot
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRunRestoreTest()}
+                    disabled={backupLoading || backupsList.length === 0}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Isolated Drill
+                  </button>
+                  <button
+                    type="button"
+                    onClick={loadBackups}
+                    disabled={backupLoading}
+                    className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700 px-2.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${backupLoading ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
+              </div>
+
+              {backupFeedback && (
+                <div className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                  backupFeedback.type === "error"
+                    ? "bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/30 dark:border-rose-900/40 dark:text-rose-300"
+                    : backupFeedback.type === "success"
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900/40 dark:text-emerald-300"
+                    : "bg-blue-50 border-blue-200 text-blue-800 dark:bg-blue-950/30 dark:border-blue-900/40 dark:text-blue-300"
+                }`}>
+                  <span>{backupFeedback.text}</span>
+                  <button type="button" onClick={() => setBackupFeedback(null)} className="font-bold underline cursor-pointer">Dismiss</button>
+                </div>
+              )}
+
+              {/* Safe Restore Policy Controls + JSON File Import */}
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-900 dark:text-white uppercase tracking-wider">Restoration Strategy &amp; Import</h4>
+                    <p className="text-[11px] text-slate-500">Default is non-destructive Merge. An automatic pre-restore backup is created before any restoration.</p>
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer hover:bg-slate-50">
+                    <Upload className="h-3.5 w-3.5" /> Import JSON Backup
+                    <input type="file" accept="application/json,.json" onChange={handleUploadBackupFile} className="hidden" />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold">
+                    <input
+                      type="radio"
+                      name="restoreMode"
+                      checked={restoreMode === "merge"}
+                      onChange={() => setRestoreMode("merge")}
+                    />
+                    <span>Safe Merge (Recommended)</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer font-semibold text-rose-700 dark:text-rose-400">
+                    <input
+                      type="radio"
+                      name="restoreMode"
+                      checked={restoreMode === "replace"}
+                      onChange={() => setRestoreMode("replace")}
+                    />
+                    <span>Destructive Replace</span>
+                  </label>
+
+                  {restoreMode === "replace" && (
+                    <input
+                      type="text"
+                      value={confirmReplacePhrase}
+                      onChange={(e) => setConfirmReplacePhrase(e.target.value)}
+                      placeholder="Type CONFIRM_RESTORE_REPLACE"
+                      className="rounded-lg border border-rose-300 bg-white dark:bg-slate-900 px-2.5 py-1 text-xs font-mono text-rose-700 dark:text-rose-300"
+                    />
+                  )}
+
+                  {uploadedSnapshot && (
+                    <button
+                      type="button"
+                      onClick={() => handleRestoreBackup()}
+                      disabled={backupLoading}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" /> Restore Uploaded Snapshot
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {backupVerifyResult && selectedBackupId && (
+                <div className="p-4 rounded-xl border border-indigo-200 bg-indigo-50/40 dark:border-indigo-900/40 dark:bg-indigo-950/20 text-xs space-y-2">
+                  <div className="flex items-center justify-between font-bold text-indigo-900 dark:text-indigo-200">
+                    <span>Verification Summary: {selectedBackupId}</span>
+                    <span>{backupVerifyResult.integrity?.valid ? "SHA-256 Valid" : "Checksum Invalid"}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    Detected Conflicts: {Array.isArray(backupVerifyResult.conflicts) ? backupVerifyResult.conflicts.length : 0}
+                  </p>
+                </div>
+              )}
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-950 text-slate-400 uppercase tracking-wider text-[10px]">
+                    <tr>
+                      <th className="p-3">Snapshot ID</th>
+                      <th className="p-3">Created</th>
+                      <th className="p-3">Records</th>
+                      <th className="p-3">SHA-256</th>
+                      <th className="p-3 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {backupsList.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="p-6 text-center text-slate-400">
+                          No owner backups created yet. Click &ldquo;Create Backup Snapshot&rdquo; to build an encrypted-ready verified archive.
+                        </td>
+                      </tr>
+                    ) : (
+                      backupsList.map((b) => (
+                        <tr key={b.backupId}>
+                          <td className="p-3 font-mono font-bold text-slate-900 dark:text-white">{b.backupId}</td>
+                          <td className="p-3 text-slate-500">{new Date(b.createdAt).toLocaleString()}</td>
+                          <td className="p-3 font-mono text-slate-700 dark:text-slate-300">{b.summary?.totalEntities ?? b.totalEntities ?? 0}</td>
+                          <td className="p-3 font-mono text-[10px] text-slate-500">{String(b.checksumSha256 || "").slice(0, 12)}...</td>
+                          <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => handleVerifyBackup(b.backupId)}
+                              className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              Verify
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleExportBackup(b.backupId)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-900/50 dark:bg-blue-950/30 dark:text-blue-300 text-[11px] font-semibold cursor-pointer"
+                            >
+                              <Download className="h-3 w-3" /> Export
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreBackup(b.backupId)}
+                              disabled={backupLoading}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" /> Restore ({restoreMode})
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}

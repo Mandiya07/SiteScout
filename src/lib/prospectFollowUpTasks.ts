@@ -10,9 +10,59 @@ import {
   TaskReminderConfig
 } from "../types";
 import { AUTHORIZED_OUTREACH_ROLES, UNAUTHORIZED_OUTREACH_ROLES } from "./prospectOutreachDelivery";
-import { db } from "./firebase";
+import { db, auth } from "./firebase";
 import { collection, doc, setDoc, getDocs, deleteDoc } from "firebase/firestore";
 import { addBusinessActivity } from "./prospectCrm";
+import {
+  enqueuePendingSync,
+  getActiveSessionUid,
+  hasSessionLifecycleStarted,
+  isOfflineError,
+  writeScopedStorageJSON
+} from "./persistenceSync";
+
+function resolveTaskUid(business: Business, actor?: TaskAssignee): string | null {
+  return (
+    actor?.uid ||
+    business.ownerId ||
+    business.userId ||
+    getActiveSessionUid() ||
+    auth?.currentUser?.uid ||
+    null
+  );
+}
+
+function saveTasksLocally(business: Business, tasks: FollowUpTask[], actor?: TaskAssignee): void {
+  const uid = resolveTaskUid(business, actor);
+  if (hasSessionLifecycleStarted() && !uid) return;
+  try {
+    if (uid) {
+      writeScopedStorageJSON(`sitescout_tasks_${business.id}`, tasks, uid);
+    } else if (typeof localStorage !== "undefined") {
+      localStorage.setItem(`sitescout_tasks_${business.id}`, JSON.stringify(tasks));
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+function persistTaskRemote(business: Business, task: FollowUpTask, actor?: TaskAssignee): void {
+  const uid = resolveTaskUid(business, actor);
+  if (!db || !auth?.currentUser || business.id.startsWith("demo-")) return;
+  setDoc(doc(db, "businesses", business.id, "tasks", task.id), JSON.parse(JSON.stringify(task)), { merge: true }).catch((err) => {
+    if (uid) {
+      enqueuePendingSync({
+        entityType: "task",
+        entityId: `${business.id}_${task.id}`,
+        ownerUid: uid,
+        operation: "upsert",
+        payload: { businessId: business.id, task },
+        lastError: err?.message || String(err),
+        status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+      });
+    }
+  });
+}
 
 /**
  * MICRO-PHASE 13A: PROSPECT FOLLOW-UP SCHEDULING AND TASK MANAGEMENT
@@ -214,18 +264,9 @@ export function createFollowUpTask(
     nextFollowUpDate: input.dueDate
   };
 
-  // Sync to local storage
-  try {
-    const key = `sitescout_tasks_${business.id}`;
-    localStorage.setItem(key, JSON.stringify(updatedTasks));
-  } catch (e) {}
-
-  // Sync to Firestore if available
-  if (db && !business.id.startsWith("demo-")) {
-    try {
-      setDoc(doc(db, "businesses", business.id, "tasks", taskId), newTask).catch(() => {});
-    } catch (e) {}
-  }
+  // Sync to UID-scoped local storage and Firestore
+  saveTasksLocally(business, updatedTasks, actor);
+  persistTaskRemote(business, newTask, actor);
 
   // Log activity
   try {
@@ -300,13 +341,9 @@ export function assignFollowUpTask(
     followUpTasks: updatedTasks
   };
 
-  // Sync to local storage & Firestore
-  try {
-    localStorage.setItem(`sitescout_tasks_${business.id}`, JSON.stringify(updatedTasks));
-    if (db && !business.id.startsWith("demo-")) {
-      setDoc(doc(db, "businesses", business.id, "tasks", taskId), updatedTask, { merge: true }).catch(() => {});
-    }
-  } catch (e) {}
+  // Sync to UID-scoped local storage & Firestore
+  saveTasksLocally(business, updatedTasks, actor);
+  persistTaskRemote(business, updatedTask, actor);
 
   return { success: true, business: updatedBusiness, task: updatedTask };
 }
@@ -390,13 +427,9 @@ export function rescheduleFollowUpTask(
     nextFollowUpDate: newSchedule.dueDate
   };
 
-  // Sync
-  try {
-    localStorage.setItem(`sitescout_tasks_${business.id}`, JSON.stringify(updatedTasks));
-    if (db && !business.id.startsWith("demo-")) {
-      setDoc(doc(db, "businesses", business.id, "tasks", taskId), updatedTask, { merge: true }).catch(() => {});
-    }
-  } catch (e) {}
+  // Sync to UID-scoped local storage & Firestore
+  saveTasksLocally(business, updatedTasks, actor);
+  persistTaskRemote(business, updatedTask, actor);
 
   return { success: true, business: updatedBusiness, task: updatedTask };
 }
@@ -462,13 +495,9 @@ export function updateFollowUpTaskStatus(
     followUpTasks: updatedTasks
   };
 
-  // Sync
-  try {
-    localStorage.setItem(`sitescout_tasks_${business.id}`, JSON.stringify(updatedTasks));
-    if (db && !business.id.startsWith("demo-")) {
-      setDoc(doc(db, "businesses", business.id, "tasks", taskId), updatedTask, { merge: true }).catch(() => {});
-    }
-  } catch (e) {}
+  // Sync to UID-scoped local storage & Firestore
+  saveTasksLocally(business, updatedTasks, actor);
+  persistTaskRemote(business, updatedTask, actor);
 
   // Auto-log activity on completion
   if (newStatus === "COMPLETED") {

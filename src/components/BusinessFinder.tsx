@@ -6,15 +6,19 @@ import {
   ChevronDown, Database, ExternalLink, CheckCircle2, XCircle, ChevronLeft, ChevronRight,
   Loader2, Radar, Trash2
 } from 'lucide-react';
-import { Business, SearchFilters, DigitalDeficitAudit, GeneratedSite } from '../types';
+import { Business, SearchFilters, DigitalDeficitAudit, GeneratedSite, SearchOutcomeStatus, ProviderStatusInfo } from '../types';
 import { SearchHistorySidebar } from './SearchHistorySidebar';
 import { hasAuthenticBusinessEmail } from '../lib/searchNormalization';
 import { deduplicateAndIngestBusinesses } from '../lib/businessIdentity';
 import { formatSocialProfilesList, getSocialProfilesForBusiness, hasAnySocialProfile } from '../lib/socialProfiles';
+import { isSimulatedBusinessRecord, classifyBusinessRecord, isEvidenceStale } from '../lib/businessTruth';
 
 interface BusinessFinderProps {
   businesses: Business[];
   loading: boolean;
+  searchOutcome?: SearchOutcomeStatus;
+  providerStatuses?: ProviderStatusInfo[];
+  apiNotice?: string | null;
   onSearch: (filters: SearchFilters) => void;
   onAnalyze: (business: Business) => void;
   onDeleteBusiness?: (business: Business) => void;
@@ -98,7 +102,7 @@ const DEFICIT_DEFINITIONS: { key: keyof DigitalDeficitAudit; label: string; icon
   { key: "missingContact", label: "No Contact Links", icon: Phone, tip: "No tel: or mailto: links detected on page" }
 ];
 
-export default function BusinessFinder({ businesses, loading, onSearch, onAnalyze, onDeleteBusiness, userSites = [], onOpenPreview, onDeepLookupContacts }: BusinessFinderProps) {
+export default function BusinessFinder({ businesses, loading, searchOutcome, providerStatuses = [], apiNotice, onSearch, onAnalyze, onDeleteBusiness, userSites = [], onOpenPreview, onDeepLookupContacts }: BusinessFinderProps) {
   const [filters, setFilters] = useState<SearchFilters>({
     country: 'Eswatini',
     city: 'Mbabane',
@@ -167,7 +171,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
 
   // Helper to test if a business is demo/synthetic
   const isDemoBusiness = (b: Business): boolean => {
-    return b.isDemo === true || b.dataType === "demo" || b.evidence?.verificationStatus === "sample_demo";
+    return isSimulatedBusinessRecord(b);
   };
 
   const realBusinesses = useMemo(
@@ -801,8 +805,74 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
         </div>
       </div>
 
+      {/* Quarantined Demo Banner if any simulated records are present in input array */}
+      {demoCount > 0 && (
+        <div className="rounded-2xl border border-amber-300 bg-amber-50/90 px-4 py-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-bold">
+            <ShieldAlert className="h-4 w-4 text-amber-600 shrink-0" />
+            <span>SIMULATED — NOT A REAL BUSINESS: {demoCount} demo/synthetic sandbox record(s) quarantined and excluded from genuine prospect results.</span>
+          </div>
+        </div>
+      )}
+
+      {/* Honest Empty State when zero genuine businesses exist */}
+      {realBusinesses.length === 0 && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm dark:border-slate-800 dark:bg-slate-900 text-center space-y-3">
+          {loading ? (
+            <div className="py-4 space-y-2">
+              <Loader2 className="h-8 w-8 mx-auto animate-spin text-blue-600" />
+              <p className="text-sm font-bold text-slate-900 dark:text-white">Querying live registries &amp; business directories...</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Checking OpenStreetMap, trade directories, and indexed sources.</p>
+            </div>
+          ) : (
+            <>
+              <AlertCircle className="h-9 w-9 mx-auto text-amber-500 opacity-80" />
+              <div className="space-y-1">
+                <span className="inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                  {searchOutcome || "NO_RESULTS"}
+                </span>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  {searchOutcome === "PROVIDER_UNAVAILABLE"
+                    ? "Live Discovery Providers Temporarily Unavailable"
+                    : searchOutcome === "PROVIDER_ERROR"
+                    ? "Live Discovery Provider Returned an Error"
+                    : searchOutcome === "SEARCH_INCOMPLETE"
+                    ? "Partial Provider Failure — No Matching Real Businesses Found"
+                    : "No Matching Authentic Businesses Found"}
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 max-w-xl mx-auto leading-relaxed">
+                  {apiNotice || "No verified business records matched your search criteria in responding directories. Synthetic or placeholder businesses are never fabricated."}
+                </p>
+              </div>
+              {providerStatuses.length > 0 && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                  {providerStatuses.map((ps) => (
+                    <span
+                      key={ps.provider}
+                      title={ps.message || `${ps.provider}: ${ps.status}`}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold border ${
+                        ps.status === "OK"
+                          ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800"
+                          : ps.status === "RATE_LIMITED" || ps.status === "UNAVAILABLE"
+                          ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800"
+                          : ps.status === "ERROR"
+                          ? "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800"
+                          : "bg-slate-50 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+                      }`}
+                    >
+                      <span>{ps.provider}:</span>
+                      <strong>{ps.status}</strong>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
       {/* Prospect Results & Sales List Export Table */}
-      {businesses.length > 0 && (
+      {realBusinesses.length > 0 && (
         <div className="rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900 text-left overflow-hidden">
           {/* Header Action Bar */}
           <div className="p-5 border-b border-slate-100 dark:border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-50/40 dark:bg-slate-900/40">
@@ -991,7 +1061,8 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                 {paginatedBusinesses.map((biz) => {
                   const defs = getBusinessDeficits(biz);
                   const defCount = biz.deficitCount ?? Object.values(defs).filter(Boolean).length;
-                  const score = biz.presenceScore ?? 40;
+                  const classificationInfo = classifyBusinessRecord(biz);
+                  const hasStaleEvidence = Array.isArray(biz.evidenceList) && biz.evidenceList.length > 0 && biz.evidenceList.every(ev => isEvidenceStale(ev));
 
                   return (
                     <tr 
@@ -1009,6 +1080,20 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                               <span className="text-[10px] px-2 py-0.2 rounded-full font-semibold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                                 {biz.category}
                               </span>
+                              {classificationInfo.classification === "GENUINE" ? (
+                                <span className="inline-flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-md font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/40">
+                                  <CheckCircle2 className="h-2.5 w-2.5" /> Genuine Reviewed
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-md font-bold bg-amber-50 text-amber-700 border border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/40" title={classificationInfo.reasons.join("; ")}>
+                                  <AlertCircle className="h-2.5 w-2.5" /> Review Required
+                                </span>
+                              )}
+                              {hasStaleEvidence && (
+                                <span className="inline-flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-md font-bold bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/40">
+                                  Stale Evidence (&gt;90d)
+                                </span>
+                              )}
                               {biz.verificationState === "CONTACT_READY" ? (
                                 <span className="inline-flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-md font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/40" title="Identity, contact phone, and website status verified via directory source checks and ready for outreach.">
                                   <CheckCircle2 className="h-2.5 w-2.5" /> Contact Ready
@@ -1033,7 +1118,7 @@ export default function BusinessFinder({ businesses, loading, onSearch, onAnalyz
                                 </span>
                               ) : (
                                 <span className="inline-flex items-center gap-1 text-[9px] px-2 py-0.5 rounded-md font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800/40">
-                                  <Zap className="h-2.5 w-2.5" /> Branch B: No Web Discovered
+                                  <Zap className="h-2.5 w-2.5" /> Branch B: {biz.websiteNeedStatus === "UNCONFIRMED_NEED" ? "Website Status Unknown" : "No Website Confirmed"}
                                 </span>
                               )}
                               {biz.sourceUrl && (

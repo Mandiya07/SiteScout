@@ -6,13 +6,16 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Helper function to check if the caller is a verified admin or bootstrapped administrator
+    // Verified admin check using Firebase Auth custom claims or server-controlled user profile role.
+    // Never trusts unverified personal email literals or client-writable role mutations.
     function isAdmin() {
       return isSignedIn() && (
-        request.auth.token.email == 'siphom.yati@gmail.com' ||
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('superAdmin', false) == true ||
+        request.auth.token.get('role', '') in ['admin', 'Admin', 'ADMIN', 'SUPER_ADMIN'] ||
         (
           exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') in ['admin', 'Admin']
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'user') in ['admin', 'Admin', 'ADMIN', 'SUPER_ADMIN']
         )
       );
     }
@@ -37,8 +40,7 @@ service cloud.firestore {
       allow create: if isSignedIn() && request.auth.uid == userId && (
         !('role' in request.resource.data) || 
         request.resource.data.role == 'user' || 
-        request.resource.data.role == 'User' ||
-        request.auth.token.email == 'siphom.yati@gmail.com'
+        request.resource.data.role == 'User'
       );
       allow update: if isSignedIn() && (
         isAdmin() ||
@@ -64,7 +66,7 @@ service cloud.firestore {
       allow list: if isSignedIn() && (
         ( 'userId' in resource.data && resource.data.userId == request.auth.uid ) ||
         ( 'ownerId' in resource.data && resource.data.ownerId == request.auth.uid ) ||
-        request.auth.token.email == 'siphom.yati@gmail.com'
+        isAdmin()
       );
       allow create: if isSignedIn() && (
         ( 'userId' in request.resource.data && request.resource.data.userId == request.auth.uid ) ||
@@ -79,18 +81,17 @@ service cloud.firestore {
     }
 
     // PUBLIC Previews collection: Public single-doc read access ONLY for clients viewing website presentation prototypes.
-    // Sanitized document containing presentation layout, theme colors, copy, and client feedback (no private CRM notes).
+    // Creating/modifying previews strictly requires authenticated ownership or admin privilege.
     match /publicPreviews/{previewToken} {
       allow get: if true;
       allow list: if isSignedIn() && (
         ( 'userId' in resource.data && resource.data.userId == request.auth.uid ) ||
         ( 'ownerId' in resource.data && resource.data.ownerId == request.auth.uid ) ||
-        request.auth.token.email == 'siphom.yati@gmail.com'
+        isAdmin()
       );
       allow create: if isSignedIn() && (
         ( 'userId' in request.resource.data && request.resource.data.userId == request.auth.uid ) ||
         ( 'ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid ) ||
-        !('userId' in request.resource.data) ||
         isAdmin()
       );
       allow update: if isSignedIn() && (
@@ -130,7 +131,7 @@ service cloud.firestore {
       allow list: if isSignedIn() && (
         ( 'userId' in resource.data && resource.data.userId == request.auth.uid ) ||
         ( 'ownerId' in resource.data && resource.data.ownerId == request.auth.uid ) ||
-        request.auth.token.email == 'siphom.yati@gmail.com'
+        isAdmin()
       );
       allow create: if isSignedIn() && (
         ( 'userId' in request.resource.data && request.resource.data.userId == request.auth.uid ) ||
@@ -143,7 +144,6 @@ service cloud.firestore {
       );
       allow delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());
 
-      // Prospect subcollections: activities, notes, followups, etc. (respects parent business ownership)
       match /activities/{activityId} {
         allow read, write: if isSignedIn() && (
           isOwner(get(/databases/$(database)/documents/businesses/$(businessId)).data) || 
@@ -165,7 +165,6 @@ service cloud.firestore {
         );
       }
 
-      // Qualification audit events: append-only history. Ordinary users cannot edit or delete!
       match /qualification_audits/{auditId} {
         allow read, create: if isSignedIn() && (
           isOwner(get(/databases/$(database)/documents/businesses/$(businessId)).data) || 
@@ -184,21 +183,17 @@ service cloud.firestore {
 
     // Proposals collection: strict user ownership isolation & secure access
     match /proposals/{proposalId} {
-      // Accessible only if explicitly flagged public with token, or owned by caller
       allow get: if (resource.data.get('isPublic', false) == true) || (isSignedIn() && (isOwner(resource.data) || isAdmin()));
-      // Listing/querying restricted strictly to document owner or admin
       allow list: if isSignedIn() && (
         ( 'userId' in resource.data && resource.data.userId == request.auth.uid ) ||
         ( 'ownerId' in resource.data && resource.data.ownerId == request.auth.uid ) ||
-        request.auth.token.email == 'siphom.yati@gmail.com'
+        isAdmin()
       );
-      // Creating proposals requires setting userId/ownerId to caller's UID
       allow create: if isSignedIn() && (
         ( 'userId' in request.resource.data && request.resource.data.userId == request.auth.uid ) ||
         ( 'ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid ) ||
         isAdmin()
       );
-      // Updating or deleting proposal requires ownership or admin, plus immutable ownership fields
       allow update: if isSignedIn() && (
         isAdmin() || 
         (isOwner(resource.data) && maintainsOwnership(request.resource.data, resource.data))

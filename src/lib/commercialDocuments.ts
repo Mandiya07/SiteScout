@@ -13,6 +13,7 @@ import { toCents, fromCents, recordFinancialLedgerEntry } from "./prospectFinanc
 import { generateSecurePreviewToken } from "./security";
 import { saveBusinessRecord } from "./businessPersistence";
 import { addBusinessActivity } from "./prospectCrm";
+import { isSimulatedBusinessRecord, isExplicitlyUnreviewedForPipeline } from "./businessTruth";
 
 /**
  * MICRO-PHASE 14A: PROPOSAL, CONTRACT, AND COMMERCIAL DOCUMENT INTEGRITY
@@ -56,6 +57,23 @@ export async function createCommercialDocument(
   document?: CommercialDocument;
   error?: string;
 }> {
+  // 0. Simulated / Unreviewed Pipeline Quarantine
+  if (isSimulatedBusinessRecord(business)) {
+    return {
+      success: false,
+      business,
+      error: "SIMULATED — NOT A REAL BUSINESS: Cannot create commercial proposals or contracts for simulated/demo records."
+    };
+  }
+  const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+  if (pipelineCheck.blocked) {
+    return {
+      success: false,
+      business,
+      error: pipelineCheck.reason || "Business requires owner verification/review before creating commercial documents."
+    };
+  }
+
   // 1. Role Authorization Check
   if (actor.role && !isUserAuthorizedForTask(actor.role)) {
     return {
@@ -416,6 +434,22 @@ export async function sendCommercialDocument(
   document?: CommercialDocument;
   error?: string;
 }> {
+  if (isSimulatedBusinessRecord(business)) {
+    return {
+      success: false,
+      business,
+      error: "SIMULATED — NOT A REAL BUSINESS: Cannot send commercial documents to simulated/demo records."
+    };
+  }
+  const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+  if (pipelineCheck.blocked) {
+    return {
+      success: false,
+      business,
+      error: pipelineCheck.reason || "Business requires owner verification/review before sending commercial documents."
+    };
+  }
+
   if (actor.role && !isUserAuthorizedForTask(actor.role)) {
     return {
       success: false,

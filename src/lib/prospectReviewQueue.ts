@@ -11,8 +11,10 @@ import {
 import { 
   evaluateProspectQualification, 
   applyQualificationOverride, 
-  revertQualificationOverride 
+  revertQualificationOverride,
+  isSimulatedBusinessRecord
 } from "./prospectQualification";
+import { isGenericDirectorySearchUrl, isEvidenceStale } from "./businessTruth";
 import { 
   createAuditActor, 
   extractCriteriaSnapshot, 
@@ -51,6 +53,10 @@ export function isUserAuthorizedForReview(user: ReviewerContext | null | undefin
  * Analyzes a prospect's data and returns an array of specific review triggers.
  */
 export function getProspectReviewReasons(business: Business): string[] {
+  if (isSimulatedBusinessRecord(business)) {
+    return ["SIMULATED — NOT A REAL BUSINESS: Quarantined demo sandbox record"];
+  }
+
   const reasons: string[] = [];
 
   // 1. Conflicting Directory Information
@@ -65,19 +71,38 @@ export function getProspectReviewReasons(business: Business): string[] {
     needStatus === "UNCONFIRMED_NEED" ||
     webStatus === "WEBSITE_NOT_DISCOVERED" ||
     webStatus === "WEBSITE_CANDIDATE" ||
+    webStatus === "WEBSITE_REQUIRES_REVIEW" ||
     (!business.presence?.isAudited && Boolean(business.presence?.websiteUrl))
   ) {
     reasons.push("Unconfirmed website status (HTTP audit pending)");
   }
 
+  // 2B. Generic Search URL / Missing Traceable Evidence (20A-1)
+  const evItems = Array.isArray(business.evidenceList) ? business.evidenceList : [];
+  const hasSpecificEvidence = evItems.some(ev => {
+    const isGen = isGenericDirectorySearchUrl(ev?.url);
+    const hasEx = Boolean((ev?.excerpt || ev?.evidenceText || "").trim().length >= 10);
+    return !isGen || hasEx;
+  });
+  if (business.sourceUrl && isGenericDirectorySearchUrl(business.sourceUrl) && !hasSpecificEvidence) {
+    reasons.push("Evidence relies only on a generic directory search URL without entity citation");
+  } else if (!hasSpecificEvidence && !business.sourceUrl && !business.evidence?.source && !business.directorySource) {
+    reasons.push("Missing traceable source reference (requires manual verification)");
+  }
+
   // 3. Stale Audit Evidence (>90 Days)
   const lastCheck = business.presence?.lastCheckedAt || business.evidence?.checkedAt;
+  let staleFlagged = false;
   if (lastCheck) {
     const ageMs = Date.now() - new Date(lastCheck).getTime();
     const ageDays = ageMs / (1000 * 60 * 60 * 24);
     if (ageDays > 90) {
+      staleFlagged = true;
       reasons.push(`Stale audit evidence (${Math.round(ageDays)} days old)`);
     }
+  }
+  if (!staleFlagged && (isEvidenceStale(business.evidence) || (evItems.length > 0 && evItems.every(ev => isEvidenceStale(ev))))) {
+    reasons.push("Stale discovery/source evidence (> 90 days old)");
   }
 
   // 4. Missing Direct Contact Coordinates
@@ -117,6 +142,9 @@ export function getProspectReviewReasons(business: Business): string[] {
  * Checks whether a business belongs in the Review Queue.
  */
 export function isProspectInReviewQueue(business: Business): boolean {
+  if (isSimulatedBusinessRecord(business)) {
+    return false;
+  }
   // Disqualified prospects without review flags are excluded from active review queue
   if (business.qualificationStatus === "DISQUALIFIED" && (!business.reviewDecisions || business.reviewDecisions.length === 0)) {
     return false;
@@ -267,6 +295,15 @@ export function executeProspectReviewAction(
   business: Business,
   input: ReviewActionInput
 ): ReviewActionResult {
+  // 0. Simulated / Demo Quarantine Guardrail
+  if (isSimulatedBusinessRecord(business)) {
+    return {
+      success: false,
+      business,
+      error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot be reviewed or qualified into the real prospect pipeline."
+    };
+  }
+
   // 1. Authorization Guardrail
   if (!isUserAuthorizedForReview(input.user)) {
     return {
@@ -389,6 +426,8 @@ export function executeProspectReviewAction(
       updatedBiz.prioritizationRank = reQual.prioritizationRank;
       updatedBiz.qualificationResult = reQual;
       updatedBiz.reviewState = "NEEDS_REVERIFICATION";
+      updatedBiz.recordClassification = "REQUIRES_REVIEW";
+      updatedBiz.pipelineEligibility = "REQUIRES_REVIEW";
       resultingStatus = "NEEDS_REVIEW";
       break;
     }
@@ -403,6 +442,8 @@ export function executeProspectReviewAction(
       updatedBiz.prioritizationRank = reQual.prioritizationRank;
       updatedBiz.qualificationResult = reQual;
       updatedBiz.reviewState = "NEEDS_REVERIFICATION";
+      updatedBiz.recordClassification = "REQUIRES_REVIEW";
+      updatedBiz.pipelineEligibility = "REQUIRES_REVIEW";
       resultingStatus = "NEEDS_REVIEW";
       break;
     }
@@ -419,6 +460,8 @@ export function executeProspectReviewAction(
         qualificationReason: `Insufficient evidence: ${input.reason}`
       };
       updatedBiz.reviewState = "REVIEWED";
+      updatedBiz.recordClassification = "REQUIRES_REVIEW";
+      updatedBiz.pipelineEligibility = "REQUIRES_REVIEW";
       resultingStatus = "UNQUALIFIED";
       break;
     }
@@ -432,6 +475,8 @@ export function executeProspectReviewAction(
         input.user
       );
       updatedBiz.reviewState = "REVIEWED";
+      updatedBiz.recordClassification = "GENUINE";
+      updatedBiz.pipelineEligibility = "ELIGIBLE";
       // Clear pending review triggers that were verified
       updatedBiz.pendingReviewReasons = [];
       resultingStatus = "QUALIFIED";
@@ -455,6 +500,8 @@ export function executeProspectReviewAction(
     case "request_reverification": {
       updatedBiz.reviewState = "NEEDS_REVERIFICATION";
       updatedBiz.verificationState = "CANDIDATE";
+      updatedBiz.recordClassification = "REQUIRES_REVIEW";
+      updatedBiz.pipelineEligibility = "REQUIRES_REVIEW";
       const reQual = evaluateProspectQualification(updatedBiz);
       updatedBiz.qualificationStatus = "NEEDS_REVIEW";
       updatedBiz.qualificationResult = reQual;

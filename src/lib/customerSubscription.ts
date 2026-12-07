@@ -15,6 +15,7 @@ import {
 import { isUserAuthorizedForTask } from "./prospectFollowUpTasks";
 import { saveBusinessRecord } from "./businessPersistence";
 import { addBusinessActivity } from "./prospectCrm";
+import { isSimulatedBusinessRecord, isExplicitlyUnreviewedForPipeline } from "./businessTruth";
 
 /**
  * MICRO-PHASE 15A: CUSTOMER ACCOUNT, SUBSCRIPTION & SERVICE ENTITLEMENT MANAGEMENT
@@ -193,6 +194,22 @@ export async function createCustomerAccount(
   subscription?: CustomerSubscription;
   error?: string;
 }> {
+  if (isSimulatedBusinessRecord(business)) {
+    return {
+      success: false,
+      business,
+      error: "SIMULATED — NOT A REAL BUSINESS: Cannot create customer accounts for simulated or demo records."
+    };
+  }
+  const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+  if (pipelineCheck.blocked) {
+    return {
+      success: false,
+      business,
+      error: pipelineCheck.reason || "Business requires owner verification/review before creating a customer account."
+    };
+  }
+
   if (actor.role && !isUserAuthorizedForTask(actor.role)) {
     return {
       success: false,
@@ -325,6 +342,23 @@ export async function convertProspectToCustomer(
   isDuplicate?: boolean;
   error?: string;
 }> {
+  // 0. Simulated / Unreviewed Quarantine (Cannot be bypassed by options.force)
+  if (isSimulatedBusinessRecord(business)) {
+    return {
+      success: false,
+      business,
+      error: "SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot be converted into real customer accounts."
+    };
+  }
+  const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+  if (pipelineCheck.blocked) {
+    return {
+      success: false,
+      business,
+      error: pipelineCheck.reason || "Business requires owner verification/review before customer conversion."
+    };
+  }
+
   // 1. Role Authorization Check
   if (actor.role && !isUserAuthorizedForTask(actor.role)) {
     return {

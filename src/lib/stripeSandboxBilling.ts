@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { deleteDurableFile, readAtomicJson, writeAtomicJson } from "../../server/durableStore";
 import {
   BillingEvent,
   BillingInterval,
@@ -48,8 +49,29 @@ import { toCents, fromCents } from "./prospectFinancials";
  * 10. Multi-tenant customer dashboard access controls.
  */
 
-// Global tracker for webhook idempotency
+// Durable tracker for billing webhook idempotency (survives server restarts)
 const processedWebhookEventIds = new Set<string>();
+let billingWebhooksHydrated = false;
+const BILLING_WEBHOOK_FILE = "sandbox_billing_webhooks.json";
+
+function ensureBillingWebhooksHydrated(): void {
+  if (billingWebhooksHydrated) return;
+  billingWebhooksHydrated = true;
+  const saved = readAtomicJson<string[]>("billing", BILLING_WEBHOOK_FILE);
+  if (Array.isArray(saved)) {
+    saved.forEach((id) => {
+      if (typeof id === "string" && id.trim()) processedWebhookEventIds.add(id);
+    });
+  }
+}
+
+function persistBillingWebhooks(): void {
+  try {
+    writeAtomicJson("billing", BILLING_WEBHOOK_FILE, Array.from(processedWebhookEventIds));
+  } catch {
+    // Non-fatal
+  }
+}
 
 /**
  * Retrieves the Stripe Sandbox Configuration.
@@ -75,7 +97,7 @@ export function getStripeSandboxConfig(envVars: Record<string, string | undefine
     isSandbox: true,
     testPublishableKey: testPubKey,
     testSecretKey: testSecKey,
-    testWebhookSecret: testWhSec || "whsec_test_secret_sitescout_sandbox",
+    testWebhookSecret: testWhSec,
     isConfigured
   };
 }
@@ -104,6 +126,17 @@ export function assertSandboxProviderAvailable(config?: StripeSandboxConfig): {
   };
 }
 
+const EPHEMERAL_SANDBOX_HMAC_KEY = crypto.randomBytes(32).toString("hex");
+
+function getSandboxSessionHmacKey(): string {
+  return (
+    process.env.SANDBOX_SESSION_HMAC_SECRET ||
+    process.env.STRIPE_TEST_SECRET_KEY ||
+    process.env.PAYMENT_WEBHOOK_SECRET ||
+    EPHEMERAL_SANDBOX_HMAC_KEY
+  );
+}
+
 /**
  * Generates an HMAC-SHA256 tamper-proof token for a checkout session.
  */
@@ -112,7 +145,7 @@ function generateTamperProofToken(
   planId: string,
   amount: number,
   currency: string,
-  secretKey: string = "sitescout_sandbox_secret_signature"
+  secretKey: string = getSandboxSessionHmacKey()
 ): string {
   return crypto
     .createHmac("sha256", secretKey)
@@ -223,6 +256,42 @@ export function verifySandboxPayment(
 ): SandboxPaymentVerificationResult {
   const verifiedAt = new Date().toISOString();
 
+  // 0. Verify session integrity token and canonical plan amount (prevent client-tampered session objects)
+  const canonicalPlan = CANONICAL_PLANS[session.planId];
+  const expectedAmount = canonicalPlan
+    ? (session.billingInterval === "ANNUAL" ? canonicalPlan.pricing.annual : canonicalPlan.pricing.monthly)
+    : session.amount;
+  const expectedToken = generateTamperProofToken(session.businessId, session.planId, expectedAmount, session.currency);
+  const actualBuf = Buffer.from(session.tamperProofToken || "");
+  const expectedBuf = Buffer.from(expectedToken);
+  if (!session.tamperProofToken || actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    return {
+      verified: false,
+      isSandbox: true,
+      transactionRef: paymentSubmission.transactionRef || "",
+      customerId: session.customerId,
+      amount: paymentSubmission.submittedAmount,
+      currency: paymentSubmission.submittedCurrency,
+      status: "tampered",
+      rejectionReason: "Session integrity verification failed: tampered or forged checkout session.",
+      verifiedAt
+    };
+  }
+
+  if (session.expiresAt && Date.parse(session.expiresAt) < Date.now()) {
+    return {
+      verified: false,
+      isSandbox: true,
+      transactionRef: paymentSubmission.transactionRef || "",
+      customerId: session.customerId,
+      amount: paymentSubmission.submittedAmount,
+      currency: paymentSubmission.submittedCurrency,
+      status: "rejected",
+      rejectionReason: "Checkout session has expired.",
+      verifiedAt
+    };
+  }
+
   // 1. Transaction reference must be present and valid
   if (!paymentSubmission.transactionRef || paymentSubmission.transactionRef.trim() === "") {
     return {
@@ -317,7 +386,7 @@ export function verifyPaymentWebhookSignature(
   payload: any,
   secret: string
 ): { verified: boolean; error?: string } {
-  if (!secret) {
+  if (!secret || secret.trim() === "") {
     return { verified: false, error: "Missing webhook secret for validation." };
   }
 
@@ -328,17 +397,23 @@ export function verifyPaymentWebhookSignature(
 
   const signatureStr = Array.isArray(rawSig) ? rawSig[0] : rawSig;
 
-  // Direct secret match
-  if (signatureStr === secret) {
-    return { verified: true };
+  // Constant-time direct secret match (only for explicit x-webhook-secret header)
+  const directSecretHeader = headers["x-webhook-secret"] || headers["X-Webhook-Secret"];
+  if (directSecretHeader) {
+    const provided = Array.isArray(directSecretHeader) ? directSecretHeader[0] : directSecretHeader;
+    const bufA = Buffer.from(provided);
+    const bufB = Buffer.from(secret);
+    if (bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB)) {
+      return { verified: true };
+    }
   }
 
-  // Stripe t=timestamp,v1=signature format
+  // Stripe t=timestamp,v1=signature format with replay tolerance check
   if (signatureStr.includes("t=") && signatureStr.includes("v1=")) {
     try {
-      const parts = signatureStr.split(",");
-      const tPart = parts.find(p => p.startsWith("t="));
-      const v1Part = parts.find(p => p.startsWith("v1="));
+      const parts = signatureStr.split(",").map((p) => p.trim());
+      const tPart = parts.find((p) => p.startsWith("t="));
+      const v1Part = parts.find((p) => p.startsWith("v1="));
 
       if (!tPart || !v1Part) {
         return { verified: false, error: "Malformed stripe-signature header structure." };
@@ -346,6 +421,12 @@ export function verifyPaymentWebhookSignature(
 
       const timestamp = tPart.substring(2);
       const signature = v1Part.substring(3);
+      const tsNum = Number(timestamp);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > 300) {
+        return { verified: false, error: "Invalid webhook signature: timestamp outside allowed tolerance window." };
+      }
+
       const payloadString = typeof payload === "string" ? payload : JSON.stringify(payload);
 
       const expected = crypto
@@ -373,12 +454,20 @@ export function verifyPaymentWebhookSignature(
  */
 export function resetWebhookIdempotencyTracker(): void {
   processedWebhookEventIds.clear();
+  billingWebhooksHydrated = true;
+  deleteDurableFile("billing", BILLING_WEBHOOK_FILE);
+}
+
+export function clearProcessedWebhookMemoryOnlyForTesting(): void {
+  processedWebhookEventIds.clear();
+  billingWebhooksHydrated = false;
 }
 
 /**
  * Checks if a webhook event ID has already been processed.
  */
 export function isWebhookEventProcessed(eventId: string): boolean {
+  ensureBillingWebhooksHydrated();
   return processedWebhookEventIds.has(eventId);
 }
 
@@ -395,7 +484,7 @@ export async function processSandboxBillingWebhook(
   business: Business,
   event: BillingEvent,
   headers: Record<string, string | string[] | undefined>,
-  webhookSecret: string = "whsec_test_secret_sitescout_sandbox",
+  webhookSecret?: string,
   actor?: TaskAssignee
 ): Promise<{
   success: boolean;
@@ -403,6 +492,8 @@ export async function processSandboxBillingWebhook(
   eventStatus: "PROCESSED" | "IGNORED_DUPLICATE" | "IGNORED_STALE" | "FAILED" | "INVALID_SIGNATURE";
   error?: string;
 }> {
+  ensureBillingWebhooksHydrated();
+
   // 1. Signature Validation
   const sigCheck = verifyPaymentWebhookSignature(headers, event, webhookSecret);
   if (!sigCheck.verified) {
@@ -435,6 +526,7 @@ export async function processSandboxBillingWebhook(
 
   if (result.success && result.eventStatus === "PROCESSED") {
     processedWebhookEventIds.add(event.eventId);
+    persistBillingWebhooks();
   }
 
   return {

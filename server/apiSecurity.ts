@@ -1,5 +1,6 @@
 import express from "express";
 import crypto from "crypto";
+import { deleteDurableFile, readAtomicJson, writeAtomicJson } from "./durableStore";
 
 /**
  * MICRO-PHASE 17D: API SECURITY, RATE LIMITING & ABUSE PREVENTION
@@ -44,10 +45,13 @@ export function applySecurityHeaders(
     res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload");
   }
 
+  // Allow Firebase Auth / Google OAuth popup windows to communicate via window.opener
+  res.setHeader("Cross-Origin-Opener-Policy", "same-origin-allow-popups");
+
   // Permissions-Policy (restrict sensitive client hardware)
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
 
-  // Content-Security-Policy (allows safe inline styles, fonts, images, scripts, frame ancestors)
+  // Content-Security-Policy (allows safe inline styles, fonts, images, scripts, auth/preview frames, frame ancestors)
   res.setHeader(
     "Content-Security-Policy",
     "default-src 'self'; " +
@@ -56,6 +60,7 @@ export function applySecurityHeaders(
     "font-src 'self' https://fonts.gstatic.com data:; " +
     "script-src 'self' 'unsafe-inline' 'unsafe-eval' https:; " +
     "connect-src 'self' https: wss:; " +
+    "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://*.google.com https: blob: data:; " +
     "frame-ancestors 'self' https://*.google.com https://*.run.app; " +
     "base-uri 'self';"
   );
@@ -72,35 +77,32 @@ export interface CorsConfig {
   isDevOrTest: boolean;
 }
 
-export function isOriginAllowed(origin: string | undefined, config: CorsConfig, req?: express.Request): boolean {
-  if (!origin) return true; // Non-browser / same-origin requests
-  if (config.isDevOrTest || process.env.VERCEL) return true; // Permissive for local dev, testing, and Vercel deployments
-  if (origin.endsWith(".vercel.app") || origin.includes("vercel.app") || origin.includes("vercel")) return true;
-  if (req) {
-    const host = req.headers.host || req.headers["x-forwarded-host"];
-    if (host && (origin === `https://${host}` || origin === `http://${host}`)) return true;
-  }
-  return config.allowedOrigins.includes(origin);
+export function isOriginAllowed(origin: string | undefined, config: CorsConfig, _req?: express.Request): boolean {
+  if (!origin) return true; // Non-browser / server-to-server requests (browser cookie requests checked separately by CSRF)
+  if (config.isDevOrTest) return true; // Permissive only for explicit local dev/testing (never production or Vercel prod)
+  const allowlist = (config.allowedOrigins || []).map((o) => o.trim()).filter((o) => o.length > 0 && o !== "*");
+  return allowlist.includes(origin);
 }
 
-export function configureCorsAndCsrf(config: CorsConfig) {
+export function configureCorsAndCsrf(configOrGetter: CorsConfig | (() => CorsConfig)) {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const config = typeof configOrGetter === "function" ? configOrGetter() : configOrGetter;
     const origin = req.headers.origin;
+    res.setHeader("Vary", "Origin");
 
     if (origin) {
-      if (isOriginAllowed(origin, config, req)) {
+      if (isOriginAllowed(origin, config, req) && origin !== "*") {
         res.setHeader("Access-Control-Allow-Origin", origin);
         res.setHeader("Access-Control-Allow-Credentials", "true");
         res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS");
         res.setHeader(
           "Access-Control-Allow-Headers",
-          "Content-Type, Authorization, X-Webhook-Secret, X-API-Key, X-Correlation-ID, X-Requested-With, stripe-signature"
+          "Content-Type, Authorization, X-Webhook-Secret, X-Webhook-Signature, X-Webhook-Timestamp, X-Outreach-Signature, X-API-Key, X-Correlation-ID, X-Requested-With, X-CSRF-Token, stripe-signature"
         );
       } else {
-        // Untrusted cross-origin request
-        const stateChangingMethods = ["POST", "PUT", "DELETE", "PATCH"];
+        const stateChangingMethods = ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"];
         if (stateChangingMethods.includes(req.method.toUpperCase())) {
-          console.warn(`[Security Alert] CSRF/CORS blocked state-changing ${req.method} from untrusted origin: ${origin}`);
+          console.warn(`[Security Alert] CORS blocked ${req.method} from untrusted origin: ${origin}`);
           return res.status(403).json({
             error: "Forbidden: Untrusted cross-origin request blocked by security policy.",
             code: "CORS_ORIGIN_NOT_ALLOWED"
@@ -125,25 +127,39 @@ export function validateCsrfProtection(
   const stateChanging = ["POST", "PUT", "DELETE", "PATCH"].includes(method);
   if (!stateChanging) return { allowed: true };
 
+  const safeAllowedOrigins = (allowedOrigins || []).map((o) => o.trim()).filter((o) => o.length > 0 && o !== "*");
   const origin = req.headers.origin || req.headers.Origin;
+  const referer = req.headers.referer || req.headers.Referer;
+  const cookie = req.headers.cookie || req.headers.Cookie;
+  const authHeader = req.headers.authorization || req.headers.Authorization;
+  const hasBearerAuth = typeof authHeader === "string" && authHeader.trim().startsWith("Bearer ");
+
   if (!origin) {
-    // If no Origin, verify Referer if present
-    const referer = req.headers.referer || req.headers.Referer;
     if (referer) {
       try {
         const refUrl = new URL(referer);
         const refOrigin = refUrl.origin;
-        if (!allowedOrigins.includes(refOrigin)) {
+        if (!safeAllowedOrigins.includes(refOrigin)) {
           return { allowed: false, error: "CSRF check failed: Referer origin not allowed." };
         }
       } catch {
         return { allowed: false, error: "CSRF check failed: Invalid Referer header." };
       }
+      return { allowed: true };
     }
+
+    // Cookie-authenticated browser mutations without Origin or Referer must be rejected unless using explicit Bearer auth
+    if (cookie && !hasBearerAuth) {
+      return {
+        allowed: false,
+        error: "CSRF check failed: Missing Origin or Referer header on cookie-authenticated request."
+      };
+    }
+
     return { allowed: true };
   }
 
-  if (!allowedOrigins.includes(origin)) {
+  if (!safeAllowedOrigins.includes(origin)) {
     return { allowed: false, error: `CSRF check failed: Untrusted Origin '${origin}'.` };
   }
 
@@ -602,7 +618,7 @@ export const globalInFlightDeduplicator = new InFlightDeduplicator();
 // =========================================================================
 
 export function authorizeCustomerResourceAccess(
-  caller: { uid: string; email?: string; role?: string },
+  caller: { uid: string; email?: string; role?: string; canonicalRole?: string; isOwner?: boolean },
   resourceOwnerId?: string,
   resourceCustomerId?: string
 ): { authorized: boolean; status: number; reason?: string } {
@@ -610,12 +626,14 @@ export function authorizeCustomerResourceAccess(
     return { authorized: false, status: 401, reason: "Authentication required." };
   }
 
-  // Admin access bypass
+  const normalizedRole = (caller.role || "").toLowerCase();
+  const normalizedCanonical = (caller.canonicalRole || "").toUpperCase();
   const isAdmin =
-    caller.email === "siphom.yati@gmail.com" ||
-    caller.role === "admin" ||
-    caller.role === "Admin" ||
-    caller.role === "SUPER_ADMIN";
+    caller.isOwner === true ||
+    normalizedRole === "admin" ||
+    normalizedRole === "super_admin" ||
+    normalizedCanonical === "ADMIN" ||
+    normalizedCanonical === "SUPER_ADMIN";
 
   if (isAdmin) {
     return { authorized: true, status: 200 };
@@ -639,73 +657,176 @@ export function authorizeCustomerResourceAccess(
 }
 
 // =========================================================================
-// 8. PAYMENT WEBHOOK SECURITY & IDEMPOTENT RETRIES
+// 8. PAYMENT & OUTREACH WEBHOOK SECURITY & IDEMPOTENT RETRIES
 // =========================================================================
 
 export class WebhookIdempotencyTracker {
   private processedEvents = new Map<string, { timestamp: number; payloadSummary: string }>();
+  private hydrated = false;
+  private storageFile: string;
+
+  constructor(storageKey: string = "webhook_idempotency") {
+    this.storageFile = `${storageKey}.json`;
+  }
+
+  private ensureHydrated(): void {
+    if (this.hydrated) return;
+    this.hydrated = true;
+    const saved = readAtomicJson<Record<string, { timestamp: number; payloadSummary: string }>>(
+      "security",
+      this.storageFile
+    );
+    if (saved && typeof saved === "object") {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v && typeof v.timestamp === "number") {
+          this.processedEvents.set(k, v);
+        }
+      }
+    }
+  }
+
+  private persist(): void {
+    try {
+      const obj: Record<string, { timestamp: number; payloadSummary: string }> = {};
+      for (const [k, v] of this.processedEvents.entries()) {
+        obj[k] = v;
+      }
+      writeAtomicJson("security", this.storageFile, obj);
+    } catch {
+      // Non-fatal in read-only edge runtimes
+    }
+  }
 
   public isProcessed(eventId: string): boolean {
+    this.ensureHydrated();
     return this.processedEvents.has(eventId);
   }
 
   public recordProcessed(eventId: string, payloadSummary: string = ""): void {
+    this.ensureHydrated();
     this.processedEvents.set(eventId, { timestamp: Date.now(), payloadSummary });
+    this.persist();
   }
 
   public clear(): void {
     this.processedEvents.clear();
+    this.hydrated = true;
+    deleteDurableFile("security", this.storageFile);
   }
 }
 
 export const globalWebhookTracker = new WebhookIdempotencyTracker();
 
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export function verifyWebhookSecretOrSignature(
   headers: Record<string, string | string[] | undefined>,
   payload: any,
-  configuredSecret?: string
-): { verified: boolean; error?: string } {
-  // If no webhook secret is configured in dev/testing, permit
-  if (!configuredSecret) {
-    return { verified: true };
+  configuredSecret?: string,
+  options?: { toleranceSeconds?: number; nowMs?: number }
+): { verified: boolean; error?: string; method?: "stripe_hmac" | "hmac_signature" | "webhook_secret" } {
+  // Always fail closed when webhook secret is not configured
+  if (!configuredSecret || configuredSecret.trim() === "") {
+    return { verified: false, error: "Webhook authentication secret is not configured." };
   }
 
-  const webhookSecretHeader = headers["x-webhook-secret"] || headers["X-Webhook-Secret"];
-  const stripeSignatureHeader = headers["stripe-signature"] || headers["Stripe-Signature"];
+  const toleranceSeconds = options?.toleranceSeconds ?? 300;
+  const nowSec = Math.floor((options?.nowMs ?? Date.now()) / 1000);
 
-  // Direct secret match
-  if (webhookSecretHeader) {
-    const provided = Array.isArray(webhookSecretHeader) ? webhookSecretHeader[0] : webhookSecretHeader;
-    const bufProvided = Buffer.from(provided);
-    const bufExpected = Buffer.from(configuredSecret);
-    if (bufProvided.length === bufExpected.length && crypto.timingSafeEqual(bufProvided, bufExpected)) {
-      return { verified: true };
+  const rawPayloadStr =
+    typeof payload === "string"
+      ? payload
+      : Buffer.isBuffer(payload)
+        ? payload.toString("utf8")
+        : JSON.stringify(payload ?? {});
+
+  const stripeSignatureHeader = headers["stripe-signature"] || headers["Stripe-Signature"];
+  if (stripeSignatureHeader) {
+    try {
+      const sig = Array.isArray(stripeSignatureHeader) ? stripeSignatureHeader[0] : stripeSignatureHeader;
+      const elements = sig.split(",").map((e) => e.trim());
+      const timestamp = elements.find((e) => e.startsWith("t="))?.slice(2);
+      const v1 = elements.find((e) => e.startsWith("v1="))?.slice(3);
+
+      if (!timestamp || !v1) {
+        return { verified: false, error: "Malformed Stripe signature header." };
+      }
+
+      const tsNum = Number(timestamp);
+      if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > toleranceSeconds) {
+        return { verified: false, error: "Invalid webhook signature: timestamp outside replay tolerance window." };
+      }
+
+      const signedPayload = `${timestamp}.${rawPayloadStr}`;
+      const expectedSig = crypto
+        .createHmac("sha256", configuredSecret)
+        .update(signedPayload)
+        .digest("hex");
+
+      if (constantTimeStringEqual(v1, expectedSig)) {
+        return { verified: true, method: "stripe_hmac" };
+      }
+      return { verified: false, error: "Invalid webhook signature." };
+    } catch {
+      return { verified: false, error: "Stripe signature validation failed." };
     }
   }
 
-  // Stripe signature verification (if payload and signature provided)
-  if (stripeSignatureHeader && typeof payload === "string") {
+  const hmacHeader =
+    headers["x-webhook-signature"] ||
+    headers["X-Webhook-Signature"] ||
+    headers["x-outreach-signature"] ||
+    headers["X-Outreach-Signature"];
+
+  if (hmacHeader) {
     try {
-      const sig = Array.isArray(stripeSignatureHeader) ? stripeSignatureHeader[0] : stripeSignatureHeader;
-      const elements = sig.split(",");
-      const timestamp = elements.find(e => e.startsWith("t="))?.slice(2);
-      const v1 = elements.find(e => e.startsWith("v1="))?.slice(3);
+      const sigStr = Array.isArray(hmacHeader) ? hmacHeader[0] : hmacHeader;
+      const tsHeader = headers["x-webhook-timestamp"] || headers["X-Webhook-Timestamp"];
+      const tsStr = Array.isArray(tsHeader) ? tsHeader[0] : tsHeader;
 
-      if (timestamp && v1) {
-        const signedPayload = `${timestamp}.${payload}`;
-        const expectedSig = crypto
-          .createHmac("sha256", configuredSecret)
-          .update(signedPayload)
-          .digest("hex");
+      let providedSig = sigStr.trim();
+      let timestampToSign = tsStr ? tsStr.trim() : "";
 
-        const bufV1 = Buffer.from(v1);
-        const bufExpectedSig = Buffer.from(expectedSig);
-        if (bufV1.length === bufExpectedSig.length && crypto.timingSafeEqual(bufV1, bufExpectedSig)) {
-          return { verified: true };
+      if (providedSig.includes("t=") && providedSig.includes("v1=")) {
+        const parts = providedSig.split(",").map((p) => p.trim());
+        timestampToSign = parts.find((p) => p.startsWith("t="))?.slice(2) || timestampToSign;
+        providedSig = parts.find((p) => p.startsWith("v1="))?.slice(3) || "";
+      } else if (providedSig.startsWith("sha256=")) {
+        providedSig = providedSig.slice(7);
+      }
+
+      if (timestampToSign) {
+        const tsNum = Number(timestampToSign);
+        if (!Number.isFinite(tsNum) || Math.abs(nowSec - tsNum) > toleranceSeconds) {
+          return { verified: false, error: "Invalid webhook signature: timestamp outside replay tolerance window." };
         }
       }
+
+      const signingInput = timestampToSign ? `${timestampToSign}.${rawPayloadStr}` : rawPayloadStr;
+      const expectedHex = crypto
+        .createHmac("sha256", configuredSecret)
+        .update(signingInput)
+        .digest("hex");
+
+      if (constantTimeStringEqual(providedSig, expectedHex)) {
+        return { verified: true, method: "hmac_signature" };
+      }
+      return { verified: false, error: "Invalid webhook HMAC signature." };
     } catch {
-      return { verified: false, error: "Stripe signature validation failed." };
+      return { verified: false, error: "Webhook HMAC validation failed." };
+    }
+  }
+
+  const webhookSecretHeader = headers["x-webhook-secret"] || headers["X-Webhook-Secret"];
+  if (webhookSecretHeader) {
+    const provided = Array.isArray(webhookSecretHeader) ? webhookSecretHeader[0] : webhookSecretHeader;
+    if (constantTimeStringEqual(provided, configuredSecret)) {
+      return { verified: true, method: "webhook_secret" };
     }
   }
 
@@ -744,10 +865,12 @@ export function sanitizeApiError(
     code = "NOT_FOUND";
   }
 
-  // Filter out raw file paths, stack traces, and database internals
+  // Filter out raw file paths, stack traces, tokens, and credentials
   message = message
     .replace(/\/[\w.-]+(\/[\w.-]+)+/g, "[sanitized-path]")
-    .replace(/(AIza|sk_live|whsec_)[a-zA-Z0-9_-]+/g, "[redacted-key]");
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[REDACTED_JWT]")
+    .replace(/(AIza|sk_live|sk_test|pk_live|whsec_|sitescout_)[a-zA-Z0-9_-]+/g, "[redacted-key]");
 
   return { error: message, code, correlationId, status };
 }

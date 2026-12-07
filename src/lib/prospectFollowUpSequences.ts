@@ -13,8 +13,17 @@ import {
 } from "../types";
 import { isUserAuthorizedForTask, createFollowUpTask, updateFollowUpTaskStatus } from "./prospectFollowUpTasks";
 import { addBusinessActivity } from "./prospectCrm";
-import { db } from "./firebase";
+import { db, auth } from "./firebase";
 import { doc, setDoc } from "firebase/firestore";
+import {
+  enqueuePendingSync,
+  getActiveSessionUid,
+  hasSessionLifecycleStarted,
+  isOfflineError,
+  readScopedStorageJSON,
+  registerSessionClearHandler,
+  writeScopedStorageJSON
+} from "./persistenceSync";
 
 /**
  * MICRO-PHASE 13B: FOLLOW-UP SEQUENCES AND SALES PIPELINE AUTOMATION
@@ -165,20 +174,32 @@ export const DEFAULT_FOLLOW_UP_SEQUENCES: FollowUpSequence[] = [
 const SEQUENCE_STORAGE_KEY = "sitescout_custom_sequences";
 const inMemoryCustomSequences: Map<string, FollowUpSequence> = new Map();
 
+registerSessionClearHandler(() => {
+  inMemoryCustomSequences.clear();
+});
+
 /**
  * Loads available sequences (combining defaults with user custom sequences).
  */
-export function getAvailableSequences(): FollowUpSequence[] {
+export function getAvailableSequences(explicitUid?: string): FollowUpSequence[] {
   const customMap = new Map<string, FollowUpSequence>();
+  const uid = explicitUid || getActiveSessionUid() || auth?.currentUser?.uid || null;
 
   // Load from in-memory cache
   inMemoryCustomSequences.forEach((seq, id) => {
     customMap.set(id, seq);
   });
 
-  // Load from localStorage if present
+  // Load from UID-scoped storage if present
   try {
-    if (typeof localStorage !== "undefined") {
+    if (uid) {
+      const parsed = readScopedStorageJSON<FollowUpSequence[]>(SEQUENCE_STORAGE_KEY, uid);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((seq) => {
+          if (seq && seq.id) customMap.set(seq.id, seq);
+        });
+      }
+    } else if (!hasSessionLifecycleStarted() && typeof localStorage !== "undefined") {
       const raw = localStorage.getItem(SEQUENCE_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
@@ -264,7 +285,11 @@ export function createFollowUpSequence(
   inMemoryCustomSequences.set(newSeq.id, newSeq);
 
   try {
-    if (typeof localStorage !== "undefined") {
+    const uid = actor?.uid || getActiveSessionUid() || auth?.currentUser?.uid || null;
+    if (uid) {
+      const existing = getAvailableSequences(uid).filter(s => !DEFAULT_FOLLOW_UP_SEQUENCES.some(d => d.id === s.id));
+      writeScopedStorageJSON(SEQUENCE_STORAGE_KEY, [...existing, newSeq], uid);
+    } else if (!hasSessionLifecycleStarted() && typeof localStorage !== "undefined") {
       const existing = getAvailableSequences().filter(s => !DEFAULT_FOLLOW_UP_SEQUENCES.some(d => d.id === s.id));
       localStorage.setItem(SEQUENCE_STORAGE_KEY, JSON.stringify([...existing, newSeq]));
     }
@@ -443,11 +468,28 @@ export function enrollProspectInSequence(
     activeSequenceEnrollmentId: enrollmentId
   };
 
-  // Sync to localStorage & Firestore
+  // Sync to UID-scoped storage & Firestore
+  const enrollUid = actor?.uid || business.ownerId || business.userId || getActiveSessionUid() || auth?.currentUser?.uid || null;
   try {
-    localStorage.setItem(`sitescout_enrollments_${business.id}`, JSON.stringify(updatedEnrollments));
-    if (db && !business.id.startsWith("demo-")) {
-      setDoc(doc(db, "businesses", business.id, "enrollments", enrollmentId), newEnrollment).catch(() => {});
+    if (enrollUid) {
+      writeScopedStorageJSON(`sitescout_enrollments_${business.id}`, updatedEnrollments, enrollUid);
+    } else if (!hasSessionLifecycleStarted() && typeof localStorage !== "undefined") {
+      localStorage.setItem(`sitescout_enrollments_${business.id}`, JSON.stringify(updatedEnrollments));
+    }
+    if (db && auth?.currentUser && !business.id.startsWith("demo-")) {
+      setDoc(doc(db, "businesses", business.id, "enrollments", enrollmentId), JSON.parse(JSON.stringify(newEnrollment))).catch((err) => {
+        if (enrollUid) {
+          enqueuePendingSync({
+            entityType: "sequence_enrollment",
+            entityId: `${business.id}_${enrollmentId}`,
+            ownerUid: enrollUid,
+            operation: "upsert",
+            payload: { businessId: business.id, enrollment: newEnrollment },
+            lastError: err?.message || String(err),
+            status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+          });
+        }
+      });
     }
   } catch (e) {}
 

@@ -1,4 +1,5 @@
 import { GeneratedSite, DeploymentStatus } from "../types";
+import { getAuthHeader } from "../lib/firebase";
 
 /**
  * Client Service for Site Generation, Refinement, Token Creation, and Deployment
@@ -16,6 +17,14 @@ export interface DeploySiteResponse {
   logs: string[];
 }
 
+async function buildSiteHeaders(idToken?: string): Promise<Record<string, string>> {
+  const authHeaders = idToken ? { Authorization: `Bearer ${idToken}` } : await getAuthHeader();
+  return {
+    "Content-Type": "application/json",
+    ...authHeaders
+  };
+}
+
 export async function generateSiteApi(params: {
   businessName: string;
   category: string;
@@ -25,12 +34,7 @@ export async function generateSiteApi(params: {
   userPrompt?: string;
   idToken?: string;
 }): Promise<GenerateSiteResponse> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
-  };
-  if (params.idToken) {
-    headers["Authorization"] = `Bearer ${params.idToken}`;
-  }
+  const headers = await buildSiteHeaders(params.idToken);
 
   const res = await fetch("/api/generate-site", {
     method: "POST",
@@ -51,12 +55,7 @@ export async function refineSiteApi(params: {
   prompt: string;
   idToken?: string;
 }): Promise<{ site: GeneratedSite; changesSummary?: string }> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
-  };
-  if (params.idToken) {
-    headers["Authorization"] = `Bearer ${params.idToken}`;
-  }
+  const headers = await buildSiteHeaders(params.idToken);
 
   const res = await fetch("/api/refine-site", {
     method: "POST",
@@ -73,12 +72,7 @@ export async function refineSiteApi(params: {
 }
 
 export async function createPreviewTokenApi(siteId: string, idToken?: string): Promise<{ previewToken: string; previewUrl: string }> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
-  };
-  if (idToken) {
-    headers["Authorization"] = `Bearer ${idToken}`;
-  }
+  const headers = await buildSiteHeaders(idToken);
 
   const res = await fetch(`/api/preview/${siteId}/generate-token`, {
     method: "POST",
@@ -94,12 +88,7 @@ export async function createPreviewTokenApi(siteId: string, idToken?: string): P
 }
 
 export async function deploySiteApi(siteId: string, customDomain?: string, idToken?: string): Promise<DeploySiteResponse> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
-  };
-  if (idToken) {
-    headers["Authorization"] = `Bearer ${idToken}`;
-  }
+  const headers = await buildSiteHeaders(idToken);
 
   const res = await fetch(`/api/sites/${siteId}/deploy`, {
     method: "POST",

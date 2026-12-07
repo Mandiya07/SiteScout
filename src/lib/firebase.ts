@@ -1,14 +1,16 @@
 import { initializeApp } from "firebase/app";
-import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, onAuthStateChanged, updateProfile } from "firebase/auth";
-import { initializeFirestore, doc, setDoc, getDoc, serverTimestamp } from "firebase/firestore";
+import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, onAuthStateChanged, updateProfile } from "firebase/auth";
+import { initializeFirestore, setLogLevel, doc, setDoc, getDoc, serverTimestamp } from "firebase/firestore";
 import firebaseConfig from '../../firebase-applet-config.json' with { type: "json" };
 
+setLogLevel("error");
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = initializeFirestore(app, {
   experimentalForceLongPolling: true,
 }, firebaseConfig.firestoreDatabaseId);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export enum OperationType {
   CREATE = 'create',
@@ -64,25 +66,14 @@ export async function getAuthHeader(): Promise<Record<string, string>> {
     }
     if (auth.currentUser) {
       const token = await auth.currentUser.getIdToken(/* forceRefresh */ false);
-      return { Authorization: `Bearer ${token}` };
-    }
-    if (typeof window !== "undefined") {
-      const stored = localStorage.getItem("sitescout_preview_user");
-      if (stored) {
-        try {
-          const userObj = JSON.parse(stored);
-          if (userObj && userObj.uid) {
-            const role = (userObj.role || "admin").toLowerCase();
-            return { Authorization: `Bearer sess_${userObj.uid}_${role}` };
-          }
-        } catch (e) {}
+      if (token) {
+        return { Authorization: `Bearer ${token}` };
       }
-      return { Authorization: `Bearer sess_preview_super_admin_admin` };
     }
   } catch (err) {
     console.warn("Failed to retrieve Auth ID Token:", err);
   }
-  return { Authorization: `Bearer sess_preview_super_admin_admin` };
+  return {};
 }
 
 export async function authedFetch(url: string, options: RequestInit = {}, retries = 2): Promise<Response> {
@@ -111,6 +102,6 @@ export async function authedFetch(url: string, options: RequestInit = {}, retrie
   return fetch(url, { ...options, headers });
 }
 
-export { signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, onAuthStateChanged, updateProfile };
+export { signInWithPopup, signInWithRedirect, getRedirectResult, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, onAuthStateChanged, updateProfile };
 export { doc, setDoc, getDoc, serverTimestamp };
 

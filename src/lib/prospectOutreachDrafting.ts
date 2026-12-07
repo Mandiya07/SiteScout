@@ -11,6 +11,7 @@ import {
   ClaimProvenanceType,
   EvidenceItem
 } from "../types";
+import { isSimulatedBusinessRecord, isExplicitlyUnreviewedForPipeline } from "./businessTruth";
 
 /**
  * MICRO-PHASE 12B: PERSONALIZED OUTREACH DRAFT GENERATION & TRUTHFULNESS CONTROLS
@@ -302,6 +303,14 @@ export function generatePersonalizedOutreachDraft(
   business: Business,
   options: DraftGenerationOptions = {}
 ): OutreachDraft {
+  if (isSimulatedBusinessRecord(business)) {
+    throw new Error("SIMULATED — NOT A REAL BUSINESS: Cannot generate outreach drafts for simulated or demo records.");
+  }
+  const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+  if (pipelineCheck.blocked) {
+    throw new Error(pipelineCheck.reason || "Business requires owner verification/review before outreach drafting.");
+  }
+
   const channel: OutreachDraftChannel = options.channel || "email";
   const tone: OutreachTone = options.tone || "Consultative";
   const length: OutreachDraftLength = options.length || "medium";

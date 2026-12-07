@@ -107,9 +107,19 @@ export function parseAllowedOrigins(originsStr?: string, env: AppEnvironment = "
  * Validates raw environment variable dictionary against strict environment rules.
  */
 export function validateServerConfig(envVars: Record<string, string | undefined>): ConfigValidationResult {
-  const env = normalizeEnvironment(envVars.NODE_ENV);
+  const vercelProd = (envVars.VERCEL_ENV || "").trim().toLowerCase() === "production";
+  const env: AppEnvironment = vercelProd ? "production" : normalizeEnvironment(envVars.NODE_ENV);
   const errors: string[] = [];
   const warnings: string[] = [];
+
+  if (
+    env === "production" &&
+    [envVars.ALLOW_DEV_AUTH_BYPASS, envVars.ENABLE_PREVIEW_AUTH, envVars.VITE_ENABLE_DEV_PREVIEW_AUTH].some(
+      (v) => (v || "").trim().toLowerCase() === "true"
+    )
+  ) {
+    errors.push("Production security error: Development/preview authentication bypass flags must not be enabled in production.");
+  }
 
   // 1. Port validation
   let port = 3000;
@@ -139,7 +149,7 @@ export function validateServerConfig(envVars: Record<string, string | undefined>
   }
 
   // 3. Allowed Origins
-  const allowedOrigins = parseAllowedOrigins(envVars.ALLOWED_ORIGINS, env);
+  const allowedOrigins = parseAllowedOrigins(envVars.ALLOWED_ORIGINS, env).filter((o) => o !== "*");
   if (env === "production" && allowedOrigins.length === 0) {
     // If not explicitly set in production, inherit the origin of the APP_URL
     try {
@@ -172,7 +182,7 @@ export function validateServerConfig(envVars: Record<string, string | undefined>
   const isInsecureDefaultSecret = rawOutreachSecret === "sitescout_webhook_secret_key";
   const isWebhookSecretConfigured = !!(rawOutreachSecret && !isInsecureDefaultSecret);
 
-  if (env === "production" && !envVars.VERCEL) {
+  if (env === "production") {
     if (!rawOutreachSecret || isInsecureDefaultSecret) {
       errors.push("Production security error: OUTREACH_WEBHOOK_SECRET must be set to a private secure key.");
     }
@@ -180,7 +190,7 @@ export function validateServerConfig(envVars: Record<string, string | undefined>
     warnings.push("OUTREACH_WEBHOOK_SECRET is using development fallback.");
   }
 
-  const rawPaymentSecret = envVars.PAYMENT_WEBHOOK_SECRET?.trim();
+  const rawPaymentSecret = (envVars.PAYMENT_WEBHOOK_SECRET || envVars.STRIPE_TEST_WEBHOOK_SECRET)?.trim();
 
   // 6. Vercel Hosting Token (Optional integration)
   const rawVercelToken = envVars.VERCEL_API_TOKEN?.trim();

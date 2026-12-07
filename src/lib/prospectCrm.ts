@@ -8,10 +8,59 @@ import {
   ProspectActivity, ProspectNote, ProspectFollowUp, CapturedLead,
   OpportunityScoreExplanation, DigitalDeficitAudit, PresenceMetrics, ProspectStatus, SalesStatus,
   PreviewApprovalStatus, ContractStatus, PaymentStatus, DealOutcome, LifecycleAuditEvent,
-  WebsiteNeedStatus, OpportunityAssessmentStatus, OpportunityConfidence
+  WebsiteNeedStatus, OpportunityAssessmentStatus, OpportunityConfidence, SeparatedAssessmentScores
 } from "../types";
 import { saveBusinessRecord } from "./businessPersistence";
 import { buildProspectContactProfile } from "./prospectContactValidation";
+import { isSimulatedBusinessRecord, isExplicitlyUnreviewedForPipeline } from "./businessTruth";
+import {
+  enqueuePendingSync,
+  getActiveSessionUid,
+  getPersistenceRemoteAdapter,
+  hasSessionLifecycleStarted,
+  isOfflineError,
+  readScopedStorageJSON,
+  registerSessionClearHandler,
+  writeScopedStorageJSON
+} from "./persistenceSync";
+
+function resolveCrmUid(explicitUid?: string | null): string | null {
+  if (typeof explicitUid === "string" && explicitUid.trim().length > 0) return explicitUid.trim();
+  return getActiveSessionUid() || auth?.currentUser?.uid || null;
+}
+
+function readCrmCache<T>(baseKey: string, explicitUid?: string | null): T[] {
+  const uid = resolveCrmUid(explicitUid);
+  if (hasSessionLifecycleStarted() && !uid) return [];
+  try {
+    if (uid) {
+      const parsed = readScopedStorageJSON<T[]>(baseKey, uid);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(baseKey);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {
+    // Non-fatal
+  }
+  return [];
+}
+
+function writeCrmCache<T>(baseKey: string, list: T[], explicitUid?: string | null): void {
+  const uid = resolveCrmUid(explicitUid);
+  if (hasSessionLifecycleStarted() && !uid) return;
+  try {
+    if (uid) {
+      writeScopedStorageJSON(baseKey, list, uid);
+    } else if (typeof localStorage !== "undefined") {
+      localStorage.setItem(baseKey, JSON.stringify(list));
+    }
+  } catch {
+    // Non-fatal
+  }
+}
 
 // ==========================================
 // 1. CANONICAL PIPELINE STAGES & DEFINITIONS
@@ -605,6 +654,24 @@ export function calculateExplainableOpportunityScore(
     recommendedPitchStrategy = "Highlight specific documented issues (e.g. non-responsive layout, missing SSL, or lack of instant WhatsApp enquiry) and present the redesigned prototype site.";
   }
 
+  const discoveryPotential = Math.round(
+    (normalizedQualityScore * 0.45) + (commercialFitScore * 0.30) + (contactabilityScore * 0.25)
+  );
+  const websiteOpportunity = websiteNeedStatus === "UNCONFIRMED_NEED"
+    ? 30
+    : Math.round(normalizedDeficitScore);
+  const rawCommercialQualification = Math.round((totalScore * 0.5) + (confidenceScore * 0.5));
+  const commercialQualification = isAudited && websiteNeedStatus !== "UNCONFIRMED_NEED" && evidenceFreshness !== "STALE"
+    ? rawCommercialQualification
+    : Math.min(45, rawCommercialQualification);
+
+  const separatedScores: SeparatedAssessmentScores = {
+    discoveryPotential: Math.min(99, Math.max(10, discoveryPotential)),
+    evidenceConfidence: confidenceScore,
+    websiteOpportunity: Math.min(99, Math.max(0, websiteOpportunity)),
+    commercialQualification: Math.min(99, Math.max(0, commercialQualification))
+  };
+
   return {
     totalScore,
     digitalDeficitScore: normalizedDeficitScore,
@@ -613,6 +680,7 @@ export function calculateExplainableOpportunityScore(
     contactabilityScore,
     evidenceConfidenceScore: confidenceScore,
     evidenceConfidenceLevel,
+    separatedScores,
     websiteNeedStatus,
     assessmentStatus,
     opportunityConfidence,
@@ -646,37 +714,60 @@ export function calculateExplainableOpportunityScore(
 // --- Activities Subcollection: /businesses/{businessId}/activities/{activityId} ---
 
 export async function addBusinessActivity(
-  businessId: string, 
-  activity: Omit<ProspectActivity, "id">, 
+  businessId: string,
+  activity: Omit<ProspectActivity, "id">,
   userId?: string
 ): Promise<ProspectActivity> {
+  const effectiveUid = resolveCrmUid(userId || activity.actorId);
   const actId = `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const payload: ProspectActivity = {
     ...activity,
     id: actId,
     businessId,
     timestamp: activity.timestamp || new Date().toISOString(),
-    actorId: userId || activity.actorId
+    actorId: effectiveUid || activity.actorId
   };
 
-  // Local storage caching for instant offline response
-  try {
-    const key = `sitescout_activities_${businessId}`;
-    const cached = localStorage.getItem(key);
-    const list: ProspectActivity[] = cached ? JSON.parse(cached) : [];
-    list.unshift(payload);
-    localStorage.setItem(key, JSON.stringify(list.slice(0, 50)));
-  } catch (e) {}
+  const key = `sitescout_activities_${businessId}`;
+  const list = readCrmCache<ProspectActivity>(key, effectiveUid);
+  list.unshift(payload);
+  writeCrmCache(key, list.slice(0, 50), effectiveUid);
 
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth.currentUser) {
+  const adapter = getPersistenceRemoteAdapter();
+  if (effectiveUid && adapter?.saveCrmRecord && !businessId.startsWith("demo-")) {
+    try {
+      await adapter.saveCrmRecord(effectiveUid, "activities", actId, payload);
+    } catch (err: any) {
+      enqueuePendingSync({
+        entityType: "crm_activity",
+        entityId: `${businessId}_${actId}`,
+        ownerUid: effectiveUid,
+        operation: "upsert",
+        payload: { businessId, docId: actId, data: payload },
+        lastError: err?.message || String(err),
+        status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+      });
+    }
+  } else if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       const cleanedPayload: Record<string, any> = { ...payload };
       Object.keys(cleanedPayload).forEach(k => {
         if (cleanedPayload[k] === undefined) delete cleanedPayload[k];
       });
       await setDoc(doc(db, "businesses", businessId, "activities", actId), cleanedPayload);
-    } catch (err) {
+    } catch (err: any) {
       console.warn(`[Firestore Subcollection] Failed to persist activity to /businesses/${businessId}/activities:`, err);
+      if (effectiveUid) {
+        enqueuePendingSync({
+          entityType: "crm_activity",
+          entityId: `${businessId}_${actId}`,
+          ownerUid: effectiveUid,
+          operation: "upsert",
+          payload: { businessId, docId: actId, data: payload },
+          lastError: err?.message || String(err),
+          status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+        });
+      }
     }
   }
 
@@ -687,14 +778,11 @@ export async function getBusinessActivities(
   businessId: string,
   userId?: string
 ): Promise<ProspectActivity[]> {
+  const effectiveUid = resolveCrmUid(userId);
   const cacheKey = `sitescout_activities_${businessId}`;
-  let cachedList: ProspectActivity[] = [];
-  try {
-    const raw = localStorage.getItem(cacheKey);
-    if (raw) cachedList = JSON.parse(raw);
-  } catch (e) {}
+  const cachedList = readCrmCache<ProspectActivity>(cacheKey, effectiveUid);
 
-  if (!db || businessId.startsWith("demo-")) {
+  if (!db || businessId.startsWith("demo-") || !auth?.currentUser) {
     return cachedList;
   }
 
@@ -706,7 +794,7 @@ export async function getBusinessActivities(
     snap.forEach(d => results.push(d.data() as ProspectActivity));
 
     if (results.length > 0) {
-      localStorage.setItem(cacheKey, JSON.stringify(results));
+      writeCrmCache(cacheKey, results, effectiveUid);
       return results;
     }
   } catch (err) {
@@ -724,56 +812,75 @@ export async function addBusinessNote(
   userId?: string,
   authorName?: string
 ): Promise<ProspectNote> {
+  const effectiveUid = resolveCrmUid(userId);
   const noteId = `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const payload: ProspectNote = {
     ...note,
     id: noteId,
     businessId,
     createdAt: new Date().toISOString(),
-    authorId: userId,
+    authorId: effectiveUid || userId,
     authorName: authorName || "SiteScout Agent",
     category: note.category || "general"
   };
 
-  // Local storage caching
-  try {
-    const key = `sitescout_notes_${businessId}`;
-    const cached = localStorage.getItem(key);
-    const list: ProspectNote[] = cached ? JSON.parse(cached) : [];
-    list.unshift(payload);
-    localStorage.setItem(key, JSON.stringify(list));
-  } catch (e) {}
+  const key = `sitescout_notes_${businessId}`;
+  const list = readCrmCache<ProspectNote>(key, effectiveUid);
+  list.unshift(payload);
+  writeCrmCache(key, list, effectiveUid);
 
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth.currentUser) {
+  const adapter = getPersistenceRemoteAdapter();
+  if (effectiveUid && adapter?.saveCrmRecord && !businessId.startsWith("demo-")) {
+    try {
+      await adapter.saveCrmRecord(effectiveUid, "notes", noteId, payload);
+    } catch (err: any) {
+      enqueuePendingSync({
+        entityType: "crm_note",
+        entityId: `${businessId}_${noteId}`,
+        ownerUid: effectiveUid,
+        operation: "upsert",
+        payload: { businessId, docId: noteId, data: payload },
+        lastError: err?.message || String(err),
+        status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+      });
+    }
+  } else if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       await setDoc(doc(db, "businesses", businessId, "notes", noteId), payload);
-    } catch (err) {
+    } catch (err: any) {
       console.warn(`[Firestore Subcollection] Failed to persist note to /businesses/${businessId}/notes:`, err);
+      if (effectiveUid) {
+        enqueuePendingSync({
+          entityType: "crm_note",
+          entityId: `${businessId}_${noteId}`,
+          ownerUid: effectiveUid,
+          operation: "upsert",
+          payload: { businessId, docId: noteId, data: payload },
+          lastError: err?.message || String(err),
+          status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+        });
+      }
     }
   }
 
-  // Auto-log note creation activity
   addBusinessActivity(businessId, {
     businessId,
     type: "follow_up_sent",
     title: "Note Added",
     description: payload.content.length > 80 ? `${payload.content.slice(0, 80)}...` : payload.content,
     timestamp: new Date().toISOString(),
-    actorId: userId
-  });
+    actorId: effectiveUid || userId
+  }, effectiveUid || userId);
 
   return payload;
 }
 
 export async function getBusinessNotes(businessId: string): Promise<ProspectNote[]> {
+  const effectiveUid = resolveCrmUid();
   const cacheKey = `sitescout_notes_${businessId}`;
-  let cachedList: ProspectNote[] = [];
-  try {
-    const raw = localStorage.getItem(cacheKey);
-    if (raw) cachedList = JSON.parse(raw);
-  } catch (e) {}
+  const cachedList = readCrmCache<ProspectNote>(cacheKey, effectiveUid);
 
-  if (!db || businessId.startsWith("demo-")) {
+  if (!db || businessId.startsWith("demo-") || !auth?.currentUser) {
     return cachedList;
   }
 
@@ -789,7 +896,7 @@ export async function getBusinessNotes(businessId: string): Promise<ProspectNote
         if (!a.isPinned && b.isPinned) return 1;
         return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
       });
-      localStorage.setItem(cacheKey, JSON.stringify(results));
+      writeCrmCache(cacheKey, results, effectiveUid);
       return results;
     }
   } catch (err) {
@@ -804,17 +911,15 @@ export async function updateBusinessNote(
   noteId: string,
   updates: Partial<ProspectNote>
 ): Promise<void> {
-  try {
-    const key = `sitescout_notes_${businessId}`;
-    const cached = localStorage.getItem(key);
-    if (cached) {
-      const list: ProspectNote[] = JSON.parse(cached);
-      const updatedList = list.map(n => n.id === noteId ? { ...n, ...updates, updatedAt: new Date().toISOString() } : n);
-      localStorage.setItem(key, JSON.stringify(updatedList));
-    }
-  } catch (e) {}
+  const effectiveUid = resolveCrmUid();
+  const key = `sitescout_notes_${businessId}`;
+  const list = readCrmCache<ProspectNote>(key, effectiveUid);
+  if (list.length > 0) {
+    const updatedList = list.map(n => n.id === noteId ? { ...n, ...updates, updatedAt: new Date().toISOString() } : n);
+    writeCrmCache(key, updatedList, effectiveUid);
+  }
 
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth.currentUser) {
+  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       await setDoc(doc(db, "businesses", businessId, "notes", noteId), {
         ...updates,
@@ -827,16 +932,14 @@ export async function updateBusinessNote(
 }
 
 export async function deleteBusinessNote(businessId: string, noteId: string): Promise<void> {
-  try {
-    const key = `sitescout_notes_${businessId}`;
-    const cached = localStorage.getItem(key);
-    if (cached) {
-      const list: ProspectNote[] = JSON.parse(cached);
-      localStorage.setItem(key, JSON.stringify(list.filter(n => n.id !== noteId)));
-    }
-  } catch (e) {}
+  const effectiveUid = resolveCrmUid();
+  const key = `sitescout_notes_${businessId}`;
+  const list = readCrmCache<ProspectNote>(key, effectiveUid);
+  if (list.length > 0) {
+    writeCrmCache(key, list.filter(n => n.id !== noteId), effectiveUid);
+  }
 
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth.currentUser) {
+  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       await deleteDoc(doc(db, "businesses", businessId, "notes", noteId));
     } catch (err) {
@@ -852,6 +955,7 @@ export async function addBusinessFollowUp(
   followUp: Omit<ProspectFollowUp, "id" | "createdAt">,
   userId?: string
 ): Promise<ProspectFollowUp> {
+  const effectiveUid = resolveCrmUid(userId);
   const followUpId = `flw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const payload: ProspectFollowUp = {
     ...followUp,
@@ -859,48 +963,66 @@ export async function addBusinessFollowUp(
     businessId,
     createdAt: new Date().toISOString(),
     status: followUp.status || "pending",
-    actorId: userId
+    actorId: effectiveUid || userId
   };
 
-  // Local storage caching
-  try {
-    const key = `sitescout_followups_${businessId}`;
-    const cached = localStorage.getItem(key);
-    const list: ProspectFollowUp[] = cached ? JSON.parse(cached) : [];
-    list.unshift(payload);
-    localStorage.setItem(key, JSON.stringify(list));
-  } catch (e) {}
+  const key = `sitescout_followups_${businessId}`;
+  const list = readCrmCache<ProspectFollowUp>(key, effectiveUid);
+  list.unshift(payload);
+  writeCrmCache(key, list, effectiveUid);
 
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth.currentUser) {
+  const adapter = getPersistenceRemoteAdapter();
+  if (effectiveUid && adapter?.saveCrmRecord && !businessId.startsWith("demo-")) {
+    try {
+      await adapter.saveCrmRecord(effectiveUid, "followups", followUpId, payload);
+    } catch (err: any) {
+      enqueuePendingSync({
+        entityType: "crm_followup",
+        entityId: `${businessId}_${followUpId}`,
+        ownerUid: effectiveUid,
+        operation: "upsert",
+        payload: { businessId, docId: followUpId, data: payload },
+        lastError: err?.message || String(err),
+        status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+      });
+    }
+  } else if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       await setDoc(doc(db, "businesses", businessId, "followups", followUpId), payload);
-    } catch (err) {
+    } catch (err: any) {
       console.warn(`[Firestore Subcollection] Failed to persist follow-up to /businesses/${businessId}/followups:`, err);
+      if (effectiveUid) {
+        enqueuePendingSync({
+          entityType: "crm_followup",
+          entityId: `${businessId}_${followUpId}`,
+          ownerUid: effectiveUid,
+          operation: "upsert",
+          payload: { businessId, docId: followUpId, data: payload },
+          lastError: err?.message || String(err),
+          status: isOfflineError(err) ? "SYNC_PENDING" : "SYNC_FAILED"
+        });
+      }
     }
   }
 
-  // Auto-log activity
   addBusinessActivity(businessId, {
     businessId,
     type: "follow_up_sent",
     title: `Follow-up Scheduled: ${payload.title}`,
     description: `Due: ${payload.dueDate} via ${payload.channel.toUpperCase()}`,
     timestamp: new Date().toISOString(),
-    actorId: userId
-  });
+    actorId: effectiveUid || userId
+  }, effectiveUid || userId);
 
   return payload;
 }
 
 export async function getBusinessFollowUps(businessId: string): Promise<ProspectFollowUp[]> {
+  const effectiveUid = resolveCrmUid();
   const cacheKey = `sitescout_followups_${businessId}`;
-  let cachedList: ProspectFollowUp[] = [];
-  try {
-    const raw = localStorage.getItem(cacheKey);
-    if (raw) cachedList = JSON.parse(raw);
-  } catch (e) {}
+  const cachedList = readCrmCache<ProspectFollowUp>(cacheKey, effectiveUid);
 
-  if (!db || businessId.startsWith("demo-")) {
+  if (!db || businessId.startsWith("demo-") || !auth?.currentUser) {
     return cachedList;
   }
 
@@ -916,7 +1038,7 @@ export async function getBusinessFollowUps(businessId: string): Promise<Prospect
         if (a.status !== "pending" && b.status === "pending") return 1;
         return new Date(a.dueDate).getTime() - new Date(b.dueDate).getTime();
       });
-      localStorage.setItem(cacheKey, JSON.stringify(results));
+      writeCrmCache(cacheKey, results, effectiveUid);
       return results;
     }
   } catch (err) {
@@ -932,17 +1054,15 @@ export async function updateBusinessFollowUp(
   updates: Partial<ProspectFollowUp>,
   userId?: string
 ): Promise<void> {
-  try {
-    const key = `sitescout_followups_${businessId}`;
-    const cached = localStorage.getItem(key);
-    if (cached) {
-      const list: ProspectFollowUp[] = JSON.parse(cached);
-      const updatedList = list.map(f => f.id === followUpId ? { ...f, ...updates } : f);
-      localStorage.setItem(key, JSON.stringify(updatedList));
-    }
-  } catch (e) {}
+  const effectiveUid = resolveCrmUid(userId);
+  const key = `sitescout_followups_${businessId}`;
+  const list = readCrmCache<ProspectFollowUp>(key, effectiveUid);
+  if (list.length > 0) {
+    const updatedList = list.map(f => f.id === followUpId ? { ...f, ...updates } : f);
+    writeCrmCache(key, updatedList, effectiveUid);
+  }
 
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth.currentUser) {
+  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       await setDoc(doc(db, "businesses", businessId, "followups", followUpId), {
         ...updates,
@@ -960,8 +1080,8 @@ export async function updateBusinessFollowUp(
       title: "Follow-up Completed",
       description: `Completed task on ${new Date().toLocaleDateString()}`,
       timestamp: new Date().toISOString(),
-      actorId: userId
-    });
+      actorId: effectiveUid || userId
+    }, effectiveUid || userId);
   }
 }
 
@@ -970,7 +1090,7 @@ export async function updateProspectStage(
   targetStage: CanonicalSalesStage,
   notes?: string,
   context?: string
-): Promise<{ success: boolean; stage: CanonicalSalesStage; message: string }> {
+): Promise<{ success: boolean; stage: CanonicalSalesStage; message: string; saveState?: string }> {
   const currentStage = toCanonicalStage(business.salesStage || business.prospectStatus);
 
   if (!isValidTransition(currentStage, targetStage, context)) {
@@ -991,7 +1111,16 @@ export async function updateProspectStage(
     business.prospectNotes = business.prospectNotes ? `${notes}\n${business.prospectNotes}` : notes;
   }
 
-  await saveBusinessRecord(business);
+  const uid = resolveCrmUid(business.ownerId || business.userId);
+  const saveRes = await saveBusinessRecord(business, uid || undefined);
+  if (!saveRes.success && !saveRes.persistedLocally) {
+    return {
+      success: false,
+      stage: currentStage,
+      saveState: saveRes.saveState,
+      message: saveRes.error || "Failed to persist stage transition."
+    };
+  }
 
   addBusinessActivity(business.id, {
     businessId: business.id,
@@ -999,26 +1128,25 @@ export async function updateProspectStage(
     title: `Lifecycle Stage Transition: ${currentStage} → ${updatedStage}`,
     description: notes || `Moved to ${updatedStage}`,
     timestamp: new Date().toISOString()
-  });
+  }, uid || undefined);
 
   return {
     success: true,
     stage: updatedStage,
+    saveState: saveRes.saveState,
     message: `Stage updated to ${updatedStage}`
   };
 }
 
 export async function deleteBusinessFollowUp(businessId: string, followUpId: string): Promise<void> {
-  try {
-    const key = `sitescout_followups_${businessId}`;
-    const cached = localStorage.getItem(key);
-    if (cached) {
-      const list: ProspectFollowUp[] = JSON.parse(cached);
-      localStorage.setItem(key, JSON.stringify(list.filter(f => f.id !== followUpId)));
-    }
-  } catch (e) {}
+  const effectiveUid = resolveCrmUid();
+  const key = `sitescout_followups_${businessId}`;
+  const list = readCrmCache<ProspectFollowUp>(key, effectiveUid);
+  if (list.length > 0) {
+    writeCrmCache(key, list.filter(f => f.id !== followUpId), effectiveUid);
+  }
 
-  if (db && !businessId.startsWith("demo-")) {
+  if (db && !businessId.startsWith("demo-") && auth?.currentUser) {
     try {
       await deleteDoc(doc(db, "businesses", businessId, "followups", followUpId));
     } catch (err) {
@@ -1032,14 +1160,11 @@ export async function deleteBusinessFollowUp(businessId: string, followUpId: str
 // ==========================================
 
 export async function getBusinessLeads(businessId: string): Promise<CapturedLead[]> {
+  const effectiveUid = resolveCrmUid();
   const cacheKey = `sitescout_leads_${businessId}`;
-  let cachedList: CapturedLead[] = [];
-  try {
-    const raw = localStorage.getItem(cacheKey);
-    if (raw) cachedList = JSON.parse(raw);
-  } catch (e) {}
+  const cachedList = readCrmCache<CapturedLead>(cacheKey, effectiveUid);
 
-  if (!db || businessId.startsWith("demo-")) {
+  if (!db || businessId.startsWith("demo-") || !auth?.currentUser) {
     return cachedList;
   }
 
@@ -1051,7 +1176,7 @@ export async function getBusinessLeads(businessId: string): Promise<CapturedLead
 
     if (results.length > 0) {
       results.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-      localStorage.setItem(cacheKey, JSON.stringify(results));
+      writeCrmCache(cacheKey, results, effectiveUid);
       return results;
     }
   } catch (err) {
@@ -1067,17 +1192,15 @@ export async function updateBusinessLeadStatus(
   status: CapturedLead["status"],
   userId?: string
 ): Promise<void> {
-  try {
-    const key = `sitescout_leads_${businessId}`;
-    const cached = localStorage.getItem(key);
-    if (cached) {
-      const list: CapturedLead[] = JSON.parse(cached);
-      const updatedList = list.map(l => l.id === leadId ? { ...l, status } : l);
-      localStorage.setItem(key, JSON.stringify(updatedList));
-    }
-  } catch (e) {}
+  const effectiveUid = resolveCrmUid(userId);
+  const key = `sitescout_leads_${businessId}`;
+  const list = readCrmCache<CapturedLead>(key, effectiveUid);
+  if (list.length > 0) {
+    const updatedList = list.map(l => l.id === leadId ? { ...l, status } : l);
+    writeCrmCache(key, updatedList, effectiveUid);
+  }
 
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth.currentUser) {
+  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       await setDoc(doc(db, "businesses", businessId, "leads", leadId), {
         status,
@@ -1094,14 +1217,15 @@ export async function updateBusinessLeadStatus(
     title: `Enquiry Status: ${status}`,
     description: `Updated lead status to ${status}`,
     timestamp: new Date().toISOString(),
-    actorId: userId
-  });
+    actorId: effectiveUid || userId
+  }, effectiveUid || userId);
 }
 
 export async function addBusinessLead(
   businessId: string,
   leadData: Omit<CapturedLead, "id" | "createdAt" | "status" | "source">
 ): Promise<CapturedLead> {
+  const effectiveUid = resolveCrmUid();
   const leadId = `lead_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
   const payload: CapturedLead = {
     ...leadData,
@@ -1113,15 +1237,12 @@ export async function addBusinessLead(
     notificationStatus: leadData.notificationStatus || "NOT_CONFIGURED"
   };
 
-  try {
-    const key = `sitescout_leads_${businessId}`;
-    const cached = localStorage.getItem(key);
-    const list: CapturedLead[] = cached ? JSON.parse(cached) : [];
-    list.unshift(payload);
-    localStorage.setItem(key, JSON.stringify(list));
-  } catch (e) {}
+  const key = `sitescout_leads_${businessId}`;
+  const list = readCrmCache<CapturedLead>(key, effectiveUid);
+  list.unshift(payload);
+  writeCrmCache(key, list, effectiveUid);
 
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth.currentUser) {
+  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       await setDoc(doc(db, "businesses", businessId, "leads", leadId), payload);
     } catch (err) {
@@ -1138,39 +1259,38 @@ export async function addBusinessLead(
 
 const memoryLifecycleAuditMap: Record<string, LifecycleAuditEvent[]> = {};
 
+registerSessionClearHandler(() => {
+  for (const k in memoryLifecycleAuditMap) {
+    delete memoryLifecycleAuditMap[k];
+  }
+});
+
 export async function recordLifecycleAuditEvent(
   businessId: string,
   event: Omit<LifecycleAuditEvent, "id" | "timestamp">,
   userId?: string
 ): Promise<LifecycleAuditEvent> {
+  const effectiveUid = resolveCrmUid(userId || event.actorId);
   const eventId = `aud_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const timestamp = new Date().toISOString();
   const payload: LifecycleAuditEvent = {
     ...event,
     id: eventId,
     timestamp,
-    actorId: userId || event.actorId
+    actorId: effectiveUid || event.actorId
   };
 
-  // 1. In-memory Map
   if (!memoryLifecycleAuditMap[businessId]) {
     memoryLifecycleAuditMap[businessId] = [];
   }
   memoryLifecycleAuditMap[businessId].unshift(payload);
 
-  // 2. Local Cache (browser)
-  try {
-    if (typeof localStorage !== "undefined") {
-      const key = `sitescout_audit_${businessId}`;
-      const cached = localStorage.getItem(key);
-      const list: LifecycleAuditEvent[] = cached ? JSON.parse(cached) : [];
-      list.unshift(payload);
-      localStorage.setItem(key, JSON.stringify(list));
-    }
-  } catch (e) {}
+  const key = `sitescout_audit_${businessId}`;
+  const list = readCrmCache<LifecycleAuditEvent>(key, effectiveUid);
+  list.unshift(payload);
+  writeCrmCache(key, list, effectiveUid);
 
-  // 3. Firestore Subcollection /businesses/{businessId}/lifecycle_audits/{eventId}
-  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test") {
+  if (db && !businessId.startsWith("demo-") && process.env.NODE_ENV !== "test" && auth?.currentUser) {
     try {
       await setDoc(doc(db, "businesses", businessId, "lifecycle_audits", eventId), payload);
     } catch (err) {
@@ -1178,36 +1298,34 @@ export async function recordLifecycleAuditEvent(
     }
   }
 
-  // 4. Activity Timeline Log
   addBusinessActivity(businessId, {
     businessId,
     type: event.eventType === "deal_closure_action" ? "deal_won" : "prospect_replied",
     title: `Lifecycle Change: ${event.previousState || "NONE"} → ${event.newState}`,
     description: `Actor: ${event.actor}. Type: ${event.eventType}`,
     timestamp,
-    actorId: userId || event.actorId,
+    actorId: effectiveUid || event.actorId,
     metadata: {
       auditId: eventId,
       previousState: event.previousState,
       newState: event.newState,
       eventType: event.eventType
     }
-  });
+  }, effectiveUid || event.actorId);
 
   return payload;
 }
 
 export async function getBusinessLifecycleAuditEvents(businessId: string): Promise<LifecycleAuditEvent[]> {
+  const effectiveUid = resolveCrmUid();
   const cacheKey = `sitescout_audit_${businessId}`;
-  let cachedList: LifecycleAuditEvent[] = memoryLifecycleAuditMap[businessId] ? [...memoryLifecycleAuditMap[businessId]] : [];
-  try {
-    if (typeof localStorage !== "undefined") {
-      const raw = localStorage.getItem(cacheKey);
-      if (raw) cachedList = JSON.parse(raw);
-    }
-  } catch (e) {}
+  const cachedFromStorage = readCrmCache<LifecycleAuditEvent>(cacheKey, effectiveUid);
+  let cachedList: LifecycleAuditEvent[] =
+    cachedFromStorage.length > 0
+      ? cachedFromStorage
+      : (memoryLifecycleAuditMap[businessId] ? [...memoryLifecycleAuditMap[businessId]] : []);
 
-  if (!db || businessId.startsWith("demo-")) {
+  if (!db || businessId.startsWith("demo-") || !auth?.currentUser) {
     return cachedList;
   }
 
@@ -1219,9 +1337,7 @@ export async function getBusinessLifecycleAuditEvents(businessId: string): Promi
 
     if (results.length > 0) {
       results.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-      if (typeof localStorage !== "undefined") {
-        localStorage.setItem(cacheKey, JSON.stringify(results));
-      }
+      writeCrmCache(cacheKey, results, effectiveUid);
       return results;
     }
   } catch (err) {
@@ -1246,23 +1362,23 @@ export async function updatePreviewApprovalStatus(
   business.previewApprovalStatus = status;
   business.updatedAt = new Date().toISOString();
 
-  // If status is approved, we mark deployment ready for review, but DO NOT modify contractStatus, paymentStatus, or dealOutcome!
   if (status === "APPROVED") {
     business.deploymentStatus = "CLIENT_APPROVED";
   }
 
-  await saveBusinessRecord(business);
+  const uid = resolveCrmUid(actorId || business.ownerId || business.userId);
+  await saveBusinessRecord(business, uid || undefined);
 
   const auditEvent = await recordLifecycleAuditEvent(business.id, {
     businessId: business.id,
     dimension: "previewApproval",
     eventType: "preview_approval_change",
     actor,
-    actorId,
+    actorId: uid || actorId,
     previousState: previousStatus,
     newState: status,
     metadata: { notes }
-  }, actorId);
+  }, uid || actorId);
 
   return {
     success: true,
@@ -1294,18 +1410,19 @@ export async function updateContractStatus(
     if (signedBy) business.contractSignedBy = signedBy;
   }
 
-  await saveBusinessRecord(business);
+  const uid = resolveCrmUid(actorId || business.ownerId || business.userId);
+  await saveBusinessRecord(business, uid || undefined);
 
   const auditEvent = await recordLifecycleAuditEvent(business.id, {
     businessId: business.id,
     dimension: "contract",
     eventType: "contract_status_change",
     actor,
-    actorId,
+    actorId: uid || actorId,
     previousState: previousStatus,
     newState: status,
     metadata: { notes, signedBy }
-  }, actorId);
+  }, uid || actorId);
 
   return {
     success: true,
@@ -1339,18 +1456,19 @@ export async function updatePaymentStatus(
     business.paymentReceivedAt = new Date().toISOString();
   }
 
-  await saveBusinessRecord(business);
+  const uid = resolveCrmUid(actorId || business.ownerId || business.userId);
+  await saveBusinessRecord(business, uid || undefined);
 
   const auditEvent = await recordLifecycleAuditEvent(business.id, {
     businessId: business.id,
     dimension: "payment",
     eventType: "payment_status_change",
     actor,
-    actorId,
+    actorId: uid || actorId,
     previousState: previousStatus,
     newState: status,
     metadata: { amount, totalValue, notes }
-  }, actorId);
+  }, uid || actorId);
 
   return {
     success: true,
@@ -1404,18 +1522,19 @@ export async function updateDealOutcome(
     business.dealOutcome = "OPEN";
   }
 
-  await saveBusinessRecord(business);
+  const uid = resolveCrmUid(actorId || business.ownerId || business.userId);
+  await saveBusinessRecord(business, uid || undefined);
 
   const auditEvent = await recordLifecycleAuditEvent(business.id, {
     businessId: business.id,
     dimension: "dealOutcome",
     eventType: outcome === "WON" ? "deal_closure_action" : "deal_outcome_change",
     actor,
-    actorId,
+    actorId: uid || actorId,
     previousState: previousOutcome,
     newState: outcome,
     metadata: { notes, isAuthorizedClosure }
-  }, actorId);
+  }, uid || actorId);
 
   return {
     success: true,
@@ -1735,7 +1854,9 @@ export interface CrmDashboardAnalytics {
  * Calculates unified CRM analytics strictly from canonical records without hardcoding or simulation.
  */
 export function calculateCrmDashboardAnalytics(businesses: Business[]): CrmDashboardAnalytics {
-  const totalProspects = businesses.length;
+  // Micro-Phase 20A-1: Exclude all SIMULATED / demo records from CRM totals & revenue metrics
+  const genuineBusinesses = (businesses || []).filter(b => !isSimulatedBusinessRecord(b));
+  const totalProspects = genuineBusinesses.length;
   
   let qualifiedProspects = 0;
   let outreachPrepared = 0;
@@ -1750,7 +1871,7 @@ export function calculateCrmDashboardAnalytics(businesses: Business[]): CrmDashb
     "QUALIFIED", "CONTACTED", "ENGAGED", "DISCOVERY", "PROPOSAL_SENT", "NEGOTIATION", "FOLLOW_UP"
   ];
 
-  businesses.forEach(b => {
+  genuineBusinesses.forEach(b => {
     // 1. Qualified prospects
     const stage = toCanonicalStage(b.salesStage || b.prospectStatus);
     const isQual = b.qualificationStatus === "QUALIFIED" || 
@@ -1816,7 +1937,7 @@ export function calculateCrmDashboardAnalytics(businesses: Business[]): CrmDashb
   const pipelineValueSummary = pipeParts.length > 0 ? pipeParts.join(" + ") : "$0.00";
 
   // 8. Verified Revenue
-  const rev = calculateRevenueMetrics(businesses);
+  const rev = calculateRevenueMetrics(genuineBusinesses);
 
   return {
     totalProspects,
@@ -1846,6 +1967,15 @@ export function createProspectFromVerifiedBusiness(
   site?: GeneratedSite,
   initialStage: CanonicalSalesStage = "QUALIFIED"
 ): Business {
+  if (isSimulatedBusinessRecord(business)) {
+    throw new Error("SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot enter the genuine prospect pipeline.");
+  }
+
+  const pipelineCheck = isExplicitlyUnreviewedForPipeline(business);
+  if (pipelineCheck.blocked) {
+    throw new Error(pipelineCheck.reason || "Business requires owner verification/review before entering the prospect pipeline.");
+  }
+
   const now = new Date().toISOString();
   const contactProfile = business.contactProfile || buildProspectContactProfile(business);
   const oppScore = business.opportunityScoreExplanation || calculateExplainableOpportunityScore(
@@ -1866,9 +1996,12 @@ export function createProspectFromVerifiedBusiness(
 
   return {
     ...business,
+    recordClassification: "GENUINE",
+    pipelineEligibility: "ELIGIBLE",
     contactProfile,
     opportunityScore: oppScore.totalScore,
     opportunityScoreExplanation: oppScore,
+    separatedScores: oppScore.separatedScores || business.separatedScores,
     qualificationStatus: business.qualificationStatus || "QUALIFIED",
     siteId,
     previewToken,

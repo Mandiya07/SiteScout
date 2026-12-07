@@ -12,6 +12,7 @@ import {
   executeProspectReviewAction,
   isUserAuthorizedForReview 
 } from "../lib/prospectReviewQueue";
+import { isSimulatedBusinessRecord } from "../lib/businessTruth";
 import { 
   ClipboardCheck, AlertTriangle, ShieldCheck, 
   Clock, CheckCircle2, XCircle, Search, Filter,
@@ -157,6 +158,7 @@ export default function ProspectReviewQueue({
   };
 
   const currentReasons = selectedBusiness ? getProspectReviewReasons(selectedBusiness) : [];
+  const selectedIsSimulated = selectedBusiness ? isSimulatedBusinessRecord(selectedBusiness) : false;
 
   return (
     <div className="space-y-6">
@@ -426,7 +428,7 @@ export default function ProspectReviewQueue({
                 </div>
 
                 {/* Primary Decision Action Shortcuts */}
-                {isAuthorized && (
+                {isAuthorized && !selectedIsSimulated && (
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       onClick={() => handleOpenActionModal("qualify_prospect")}
@@ -445,6 +447,13 @@ export default function ProspectReviewQueue({
                   </div>
                 )}
               </div>
+
+              {selectedIsSimulated && (
+                <div className="p-4 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 text-xs text-rose-900 dark:text-rose-200 flex items-center gap-2 font-bold">
+                  <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                  <span>SIMULATED — NOT A REAL BUSINESS: Demo or synthetic records cannot be qualified or promoted into genuine pipelines.</span>
+                </div>
+              )}
 
               {/* Active Review Triggers Callout */}
               {currentReasons.length > 0 && (
@@ -526,7 +535,7 @@ export default function ProspectReviewQueue({
                         <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Business Name</span>
                         <div className="text-sm font-semibold text-slate-900 dark:text-white mt-0.5">{selectedBusiness.name}</div>
                       </div>
-                      {isAuthorized && (
+                      {isAuthorized && !selectedIsSimulated && (
                         <button
                           onClick={() => handleOpenActionModal("correct_field", "name", selectedBusiness.name)}
                           className="px-2 py-1 text-[11px] rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-50 font-medium shrink-0"
@@ -542,7 +551,7 @@ export default function ProspectReviewQueue({
                         <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Category</span>
                         <div className="text-sm font-semibold text-slate-900 dark:text-white mt-0.5">{selectedBusiness.category}</div>
                       </div>
-                      {isAuthorized && (
+                      {isAuthorized && !selectedIsSimulated && (
                         <button
                           onClick={() => handleOpenActionModal("correct_field", "category", selectedBusiness.category)}
                           className="px-2 py-1 text-[11px] rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-50 font-medium shrink-0"
@@ -561,7 +570,7 @@ export default function ProspectReviewQueue({
                           {selectedBusiness.phone || "Unlisted"}
                         </div>
                       </div>
-                      {isAuthorized && (
+                      {isAuthorized && !selectedIsSimulated && (
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             onClick={() => handleOpenActionModal("confirm_field", "phone", selectedBusiness.phone)}
@@ -588,7 +597,7 @@ export default function ProspectReviewQueue({
                           {selectedBusiness.address || "Unlisted"}
                         </div>
                       </div>
-                      {isAuthorized && (
+                      {isAuthorized && !selectedIsSimulated && (
                         <button
                           onClick={() => handleOpenActionModal("correct_field", "address", selectedBusiness.address)}
                           className="px-2 py-1 text-[11px] rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-50 font-medium shrink-0"
@@ -607,7 +616,7 @@ export default function ProspectReviewQueue({
                           {selectedBusiness.presence?.websiteUrl || selectedBusiness.sourceUrl || "No website domain indexed"}
                         </div>
                       </div>
-                      {isAuthorized && (
+                      {isAuthorized && !selectedIsSimulated && (
                         <button
                           onClick={() => handleOpenActionModal("correct_field", "websiteUrl", selectedBusiness.presence?.websiteUrl || "")}
                           className="px-2 py-1 text-[11px] rounded-lg bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-50 font-medium shrink-0"
@@ -627,7 +636,7 @@ export default function ProspectReviewQueue({
                     <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
                       Technical Findings &amp; Evidence Flags
                     </h3>
-                    {isAuthorized && (
+                    {isAuthorized && !selectedIsSimulated && (
                       <div className="flex items-center gap-2">
                         <button
                           onClick={() => handleOpenActionModal("mark_evidence_stale")}
@@ -744,7 +753,7 @@ export default function ProspectReviewQueue({
                   </div>
 
                   {/* Manual Override Action Controls */}
-                  {isAuthorized && (
+                  {isAuthorized && !selectedIsSimulated && (
                     <div className="pt-2 flex flex-wrap gap-2.5">
                       <button
                         onClick={() => handleOpenActionModal("qualify_prospect")}

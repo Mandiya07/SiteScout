@@ -10,6 +10,13 @@ import {
 } from "../types";
 import { db, auth } from "./firebase";
 import { collection, doc, setDoc, getDocs } from "firebase/firestore";
+import {
+  getActiveSessionUid,
+  hasSessionLifecycleStarted,
+  readScopedStorageJSON,
+  registerSessionClearHandler,
+  writeScopedStorageJSON
+} from "./persistenceSync";
 
 /**
  * MICRO-PHASE 11D: PROSPECT QUALIFICATION AUDIT TRAIL AND DECISION HISTORY ENGINE
@@ -22,6 +29,12 @@ import { collection, doc, setDoc, getDocs } from "firebase/firestore";
 
 // In-memory audit cache map for instant access & sandbox/demo environments
 const memoryQualificationAuditMap: Record<string, QualificationAuditEvent[]> = {};
+
+registerSessionClearHandler(() => {
+  for (const k in memoryQualificationAuditMap) {
+    delete memoryQualificationAuditMap[k];
+  }
+});
 
 /**
  * Strips secrets, bearer tokens, or sensitive API keys from audit rationales.
@@ -266,14 +279,19 @@ export async function recordQualificationAuditEvent(
     business.updatedAt = timestamp;
   }
 
-  // 7. Browser Local Storage Cache
+  // 7. UID-Scoped Browser Local Storage Cache
   try {
-    if (typeof localStorage !== "undefined") {
-      const key = `sitescout_qual_audit_${businessId}`;
-      const cached = localStorage.getItem(key);
+    const cacheKey = `sitescout_qual_audit_${businessId}`;
+    const ownerUid = business?.ownerId || business?.userId || getActiveSessionUid() || auth?.currentUser?.uid || null;
+    if (ownerUid) {
+      const existingList = readScopedStorageJSON<QualificationAuditEvent[]>(cacheKey, ownerUid) || [];
+      existingList.unshift(payload);
+      writeScopedStorageJSON(cacheKey, existingList, ownerUid);
+    } else if (!hasSessionLifecycleStarted() && typeof localStorage !== "undefined") {
+      const cached = localStorage.getItem(cacheKey);
       const list: QualificationAuditEvent[] = cached ? JSON.parse(cached) : [];
       list.unshift(payload);
-      localStorage.setItem(key, JSON.stringify(list));
+      localStorage.setItem(cacheKey, JSON.stringify(list));
     }
   } catch (e) {
     // Non-fatal cache failure
@@ -317,28 +335,29 @@ export async function getProspectQualificationAuditTrail(
     ? [...memoryQualificationAuditMap[businessId]]
     : [];
 
-  // Try local browser cache
+  // Try UID-scoped local cache
   try {
-    if (typeof localStorage !== "undefined") {
-      const raw = localStorage.getItem(cacheKey);
-      if (raw) {
-        const parsed: QualificationAuditEvent[] = JSON.parse(raw);
-        // Merge without duplicates
-        const existingIds = new Set(results.map(r => r.id));
-        parsed.forEach(p => {
-          if (!existingIds.has(p.id)) {
-            results.push(p);
-            existingIds.add(p.id);
-          }
-        });
-      }
+    const ownerUid = user?.uid || getActiveSessionUid() || auth?.currentUser?.uid || null;
+    const parsed = ownerUid
+      ? readScopedStorageJSON<QualificationAuditEvent[]>(cacheKey, ownerUid)
+      : (!hasSessionLifecycleStarted() && typeof localStorage !== "undefined"
+          ? JSON.parse(localStorage.getItem(cacheKey) || "null")
+          : null);
+    if (Array.isArray(parsed)) {
+      const existingIds = new Set(results.map(r => r.id));
+      parsed.forEach(p => {
+        if (!existingIds.has(p.id)) {
+          results.push(p);
+          existingIds.add(p.id);
+        }
+      });
     }
   } catch (e) {
     // Non-fatal
   }
 
   // Firestore Subcollection
-  if (db && !businessId.startsWith("demo-")) {
+  if (db && !businessId.startsWith("demo-") && auth?.currentUser) {
     try {
       const colRef = collection(db, "businesses", businessId, "qualification_audits");
       const snap = await getDocs(colRef);

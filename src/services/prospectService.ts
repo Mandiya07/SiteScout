@@ -1,4 +1,5 @@
 import { Prospect } from "../types";
+import { getAuthHeader } from "../lib/firebase";
 
 /**
  * Client Service for Prospect Discovery, Audit Analysis, and CRM Sync
@@ -28,13 +29,16 @@ export interface DiscoverProspectsResponse {
   retryAfterSeconds?: number;
 }
 
-export async function discoverProspectsApi(params: DiscoverProspectsParams): Promise<DiscoverProspectsResponse> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
+async function buildServiceHeaders(idToken?: string): Promise<Record<string, string>> {
+  const authHeaders = idToken ? { Authorization: `Bearer ${idToken}` } : await getAuthHeader();
+  return {
+    "Content-Type": "application/json",
+    ...authHeaders
   };
-  if (params.idToken) {
-    headers["Authorization"] = `Bearer ${params.idToken}`;
-  }
+}
+
+export async function discoverProspectsApi(params: DiscoverProspectsParams): Promise<DiscoverProspectsResponse> {
+  const headers = await buildServiceHeaders(params.idToken);
 
   const res = await fetch("/api/discover-prospects", {
     method: "POST",
@@ -76,14 +80,9 @@ export async function discoverProspectsApi(params: DiscoverProspectsParams): Pro
 }
 
 export async function auditWebsiteApi(url: string, businessName = "", category = "", idToken?: string) {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
-  };
-  if (idToken) {
-    headers["Authorization"] = `Bearer ${idToken}`;
-  }
+  const headers = await buildServiceHeaders(idToken);
 
-  const res = await fetch("/api/audit-website", {
+  const res = await fetch("/api/audit-url", {
     method: "POST",
     headers,
     body: JSON.stringify({ url, businessName, category })
@@ -98,12 +97,7 @@ export async function auditWebsiteApi(url: string, businessName = "", category =
 }
 
 export async function analyzeOpportunityApi(business: Prospect, idToken?: string) {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json"
-  };
-  if (idToken) {
-    headers["Authorization"] = `Bearer ${idToken}`;
-  }
+  const headers = await buildServiceHeaders(idToken);
 
   const res = await fetch("/api/analyze", {
     method: "POST",

@@ -37,6 +37,7 @@ export default function OpportunityScoreModal({
   const [showOverrideForm, setShowOverrideForm] = useState(false);
   const [overrideStatus, setOverrideStatus] = useState<QualificationStatus>("QUALIFIED");
   const [overrideReason, setOverrideReason] = useState("");
+  const [overrideError, setOverrideError] = useState<string | null>(null);
   const [revertReason, setRevertReason] = useState("");
   const [showRevertForm, setShowRevertForm] = useState(false);
 
@@ -67,9 +68,10 @@ export default function OpportunityScoreModal({
 
   const handleApplyOverride = () => {
     if (!overrideReason.trim()) {
-      alert("Please provide an audit rationale/reason for this manual qualification change.");
+      setOverrideError("Please provide an audit rationale/reason for this manual qualification change.");
       return;
     }
+    setOverrideError(null);
     const user = currentUser || { uid: "usr_agent", displayName: "Sales Representative" };
     const updated = applyQualificationOverride(business, overrideStatus, overrideReason, user);
     if (onUpdateBusiness) {
@@ -301,6 +303,28 @@ export default function OpportunityScoreModal({
                   </p>
                 </div>
               </div>
+
+              {/* Separated Evidence-First Dimensions */}
+              {explanation.separatedScores && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Discovery Potential</div>
+                    <div className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">{explanation.separatedScores.discoveryPotential}%</div>
+                  </div>
+                  <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Evidence Confidence</div>
+                    <div className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">{explanation.separatedScores.evidenceConfidence}%</div>
+                  </div>
+                  <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Website Opportunity</div>
+                    <div className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">{explanation.separatedScores.websiteOpportunity}%</div>
+                  </div>
+                  <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Commercial Qualification</div>
+                    <div className="text-base font-extrabold text-slate-900 dark:text-white mt-0.5">{explanation.separatedScores.commercialQualification}%</div>
+                  </div>
+                </div>
+              )}
 
               {/* Executive Summary */}
               <div className="p-4 rounded-xl bg-slate-100 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2">
@@ -660,14 +684,25 @@ export default function OpportunityScoreModal({
                         type="text"
                         placeholder="e.g. Verified active phone call with manager confirming interest in redesign."
                         value={overrideReason}
-                        onChange={(e) => setOverrideReason(e.target.value)}
+                        onChange={(e) => {
+                          setOverrideReason(e.target.value);
+                          if (overrideError) setOverrideError(null);
+                        }}
                         className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
                       />
+                      {overrideError && (
+                        <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 mt-1">
+                          {overrideError}
+                        </p>
+                      )}
                     </div>
                     <div className="flex items-center justify-end gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => setShowOverrideForm(false)}
+                        onClick={() => {
+                          setShowOverrideForm(false);
+                          setOverrideError(null);
+                        }}
                         className="px-3 py-1 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400 cursor-pointer"
                       >
                         Cancel

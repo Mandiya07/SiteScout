@@ -2092,8 +2092,10 @@ export function getAuthenticDirectoryBusinesses(
       };
 
       const defCount = Object.values(presence.deficits).filter(Boolean).length;
-      const presenceScore = isLiveWebsite ? 68 : 34;
-      const opportunityScore = isLiveWebsite ? 65 : 92;
+      const presenceScore = isLiveWebsite ? 68 : 28;
+      const nowIso = new Date().toISOString();
+      const discoveryPotential = Math.min(85, Math.round(item.rating * 16));
+      const opportunityScore = isLiveWebsite ? 58 : 42; // Un-audited records must not inflate websiteOpportunity to 92 before audit
 
       const id = `biz_real_${item.city.toLowerCase().replace(/[^a-z0-9]/g, "_")}_${item.name.toLowerCase().replace(/[^a-z0-9]/g, "_")}`;
 
@@ -2113,25 +2115,39 @@ export function getAuthenticDirectoryBusinesses(
         providerName: item.directorySource,
         providerId: id,
         sourceUrl: item.sourceUrl,
-        retrievedAt: new Date().toISOString(),
+        retrievedAt: nowIso,
         evidenceList: [
           {
             id: `ev_${id}`,
             sourceType: "BUSINESS_DIRECTORY",
             url: item.sourceUrl,
             sourceTitle: `${item.name} - ${item.directorySource}`,
-            retrievedAt: new Date().toISOString(),
+            retrievedAt: nowIso,
+            lastCheckedAt: nowIso,
+            isStale: false,
+            excerpt: `${item.name} | ${item.address}${phoneValidation.isValid ? ` | ${phoneValidation.formattedPhone}` : ""}${cleanEmail ? ` | ${cleanEmail}` : ""}`,
+            evidenceText: `${item.name} | ${item.address}${phoneValidation.isValid ? ` | ${phoneValidation.formattedPhone}` : ""}${cleanEmail ? ` | ${cleanEmail}` : ""}`,
             supports: [
+              "businessName",
               "name",
               "address",
+              "category",
               ...(phoneValidation.isValid ? ["phone"] : []),
-              ...(cleanEmail ? ["email"] : [])
+              ...(cleanEmail ? ["email"] : []),
+              ...(isLiveWebsite ? ["website"] : []),
+              ...(item.rating > 0 ? ["rating", "reviews"] : [])
             ],
             associationMethod: "EXACT_URL",
             confidence: 0.95
           }
         ],
         verificationState: (phoneValidation.isValid || Boolean(cleanEmail)) ? "CONTACT_READY" : "CANDIDATE",
+        reviewState: "PENDING",
+        pendingReviewReasons: isLiveWebsite
+          ? ["Website URL discovered; technical HTTP audit pending"]
+          : ["Website not discovered; absence & need must be confirmed during review"],
+        recordClassification: "REQUIRES_REVIEW",
+        pipelineEligibility: "REQUIRES_REVIEW",
         salesStage: "DISCOVERED",
         isDemo: false,
         dataType: "real",
@@ -2149,9 +2165,18 @@ export function getAuthenticDirectoryBusinesses(
         deficitCount: defCount,
         presenceScore,
         businessQualityScore: Math.round(item.rating * 19),
-        digitalDeficitScore: defCount * 7,
+        digitalDeficitScore: isLiveWebsite ? 45 : 20,
         websiteOpportunityScore: opportunityScore,
         opportunityScore,
+        separatedScores: {
+          discoveryPotential,
+          evidenceConfidence: 78,
+          websiteOpportunity: isLiveWebsite ? 58 : 30,
+          commercialQualification: 40
+        },
+        websiteNeedStatus: isLiveWebsite ? "NEEDS_MODERNIZATION" : "UNCONFIRMED_NEED",
+        assessmentStatus: "UNCHECKED",
+        opportunityConfidence: isLiveWebsite ? "MEDIUM" : "UNCONFIRMED",
         description: item.description
       };
 

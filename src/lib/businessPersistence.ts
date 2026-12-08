@@ -226,7 +226,15 @@ export function getDeletedLeadTombstones(userId?: string): LeadTombstone[] {
   } catch {
     // Non-fatal
   }
-  return Array.from(legacyDeletedTombstones.values());
+  const preSessionTombstones = [...legacyDeletedTombstones.values()];
+  if (preSessionTombstones.length === 0) {
+    for (const uidMap of memoryDeletedTombstonesByUid.values()) {
+      for (const t of uidMap.values()) {
+        preSessionTombstones.push(t);
+      }
+    }
+  }
+  return preSessionTombstones;
 }
 
 function setDeletedLeadTombstonesLocal(tombstones: LeadTombstone[], userId?: string): void {
@@ -371,7 +379,15 @@ export function getDeletedSiteIds(userId?: string): Set<string> {
   } catch {
     // Non-fatal
   }
-  return new Set(legacyDeletedSiteIds);
+  const preSessionSiteIds = new Set(legacyDeletedSiteIds);
+  if (preSessionSiteIds.size === 0) {
+    for (const uidSet of memoryDeletedSiteIdsByUid.values()) {
+      for (const id of uidSet) {
+        preSessionSiteIds.add(id);
+      }
+    }
+  }
+  return preSessionSiteIds;
 }
 
 function saveDeletedSiteIdsLocal(ids: Set<string>, userId?: string): void {

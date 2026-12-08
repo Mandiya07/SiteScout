@@ -140,9 +140,23 @@ export function recordProviderOutcome(success: boolean, isTransientError: boolea
 /**
  * Classifies error objects into actionable status codes and standard error types.
  */
+function safeSerializeError(error: any): string {
+  if (typeof error === "string") return error;
+  if (typeof error?.message === "string" && error.message) return error.message;
+  try {
+    return JSON.stringify(error) || String(error ?? "");
+  } catch {
+    try {
+      return String(error ?? "");
+    } catch {
+      return "Unknown search error";
+    }
+  }
+}
+
 export function classifySearchError(error: any): ClassifiedSearchError {
   const status = error?.status || error?.code || error?.response?.status;
-  const messageStr = typeof error === 'string' ? error : (error?.message || JSON.stringify(error));
+  const messageStr = safeSerializeError(error);
 
   if (messageStr.includes("timed out") || messageStr.includes("ETIMEDOUT") || messageStr.includes("Live directory search timed out")) {
     return {

@@ -191,6 +191,7 @@ import {
 } from "./server/authSecurity";
 
 import fs from "fs";
+import bundledFirebaseConfigFile from "./firebase-applet-config.json";
 
 dotenv.config();
 
@@ -217,7 +218,9 @@ function resolveRuntimeCorsConfig() {
   };
 }
 
-let firebaseConfigFile: any = {};
+let firebaseConfigFile: any = bundledFirebaseConfigFile && typeof bundledFirebaseConfigFile === "object"
+  ? { ...bundledFirebaseConfigFile }
+  : {};
 try {
   const configPath = path.join(process.cwd(), "firebase-applet-config.json");
   if (fs.existsSync(configPath)) {
@@ -405,28 +408,44 @@ async function authenticateBearerToken(
   }
 
   let dbUserRole: string | null = null;
-  if (db) {
+  const isTestEnv = normalizeEnvironment(process.env.NODE_ENV) === "testing" && !isProductionRuntime(process.env);
+  if (!isTestEnv && firebaseConfig.projectId) {
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => controller.abort(), 1000);
     try {
-      const userSnap = await Promise.race([
-        getDoc(doc(db, "users", verification.uid)),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))
-      ]);
-      if (userSnap && userSnap.exists()) {
-        const userData = userSnap.data();
-        if (typeof userData?.role === "string") {
-          dbUserRole = userData.role;
+      const databaseId = firebaseConfig.firestoreDatabaseId || "(default)";
+      const restUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/${encodeURIComponent(databaseId)}/documents/users/${encodeURIComponent(verification.uid)}`;
+      const restRes = await fetch(restUrl, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${idToken}` },
+        signal: controller.signal
+      });
+      if (restRes.ok) {
+        const userDoc: any = await restRes.json().catch(() => null);
+        const roleVal = userDoc?.fields?.role?.stringValue;
+        if (typeof roleVal === "string") {
+          dbUserRole = roleVal;
         }
       }
     } catch {
       // Fall back to claims/env owner check when Firestore read is unavailable
+    } finally {
+      clearTimeout(timeoutHandle);
     }
   }
 
   const roleInfo = resolveServerUserRole(verification.claims, { dbUserRole });
 
+  let safeBody: any;
+  try {
+    safeBody = req.body;
+  } catch {
+    safeBody = undefined;
+  }
+
   const spoofedHeaders = detectSpoofedIdentityHeaders({
     headers: req.headers,
-    body: req.body
+    body: safeBody
   });
   if (spoofedHeaders.length > 0) {
     emitSecurityAuditEvent({
@@ -846,14 +865,15 @@ function parseCityAndCountryInputs(
 
 // Module 3 & 4 API: Real Live Business Directory Search & Discovery
 async function handleSearchAndDiscovery(req: express.Request, res: express.Response) {
-  const validation = validateSearchPayload(req.body);
-  if (!validation.valid) {
-    return res.status(400).json({
-      error: validation.errors[0],
-      errors: validation.errors,
-      code: "INVALID_SEARCH_PAYLOAD"
-    });
-  }
+  try {
+    const validation = validateSearchPayload(req.body);
+    if (!validation.valid) {
+      return res.status(400).json({
+        error: validation.errors[0],
+        errors: validation.errors,
+        code: "INVALID_SEARCH_PAYLOAD"
+      });
+    }
 
   const rawBody = req.body || {};
   const rawCategory = rawBody.category || "Construction";
@@ -1197,7 +1217,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         }
         return (async () => {
           try {
-            const searchTimeoutMs = process.env.VERCEL ? 13000 : 45000;
+            const searchTimeoutMs = process.env.VERCEL ? 18000 : 45000;
             const response = await withTimeout(
               generateContentWithRetry({
                 model: "gemini-4-hydrogen",
@@ -1727,26 +1747,42 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
       statusCode: classified.statusCode
     });
 
-    console.info(`[Search Directory Notice] Query for '${category}' in '${city}' (${classified.errorCode}):`, error.message || error);
+    console.info(`[Search Directory Notice] Query for '${category}' in '${city}' (${classified.errorCode}):`, error?.message || error);
 
     // Return explicit error status response with empty businesses
     const errOutcome: SearchOutcomeStatus = classified.errorCode === "PROVIDER_OUTAGE" ? "PROVIDER_UNAVAILABLE" : "PROVIDER_ERROR";
-    res.status(classified.statusCode || 500).json({
-      success: false,
-      correlationId,
-      error: classified.message || "Live directory search is currently unavailable. Please try again.",
-      errorCode: classified.errorCode,
-      searchOutcome: errOutcome,
-      providerStatuses: [{
-        provider: directorySource || "Live Search Grounding",
-        status: classified.errorCode === "RATE_LIMITED" ? "RATE_LIMITED" : "ERROR",
-        resultCount: 0,
-        message: classified.message
-      }] as ProviderStatusInfo[],
-      status: classified.statusCode || 500,
-      businesses: [],
-      retryAfterSeconds: classified.retryAfterSeconds
-    });
+    if (!res.headersSent) {
+      res.status(classified.statusCode || 500).json({
+        success: false,
+        correlationId,
+        error: classified.message || "Live directory search is currently unavailable. Please try again.",
+        errorCode: classified.errorCode,
+        searchOutcome: errOutcome,
+        providerStatuses: [{
+          provider: directorySource || "Live Search Grounding",
+          status: classified.errorCode === "RATE_LIMITED" ? "RATE_LIMITED" : "ERROR",
+          resultCount: 0,
+          message: classified.message
+        }] as ProviderStatusInfo[],
+        status: classified.statusCode || 500,
+        businesses: [],
+        retryAfterSeconds: classified.retryAfterSeconds
+      });
+    }
+  }
+  } catch (fatalErr: any) {
+    console.error("[Search API Fatal Fallback]:", fatalErr?.message || fatalErr);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        success: false,
+        error: fatalErr?.message || "Live directory search failed unexpectedly.",
+        errorCode: "UNKNOWN_ERROR",
+        searchOutcome: "PROVIDER_ERROR" as SearchOutcomeStatus,
+        providerStatuses: [] as ProviderStatusInfo[],
+        status: 500,
+        businesses: []
+      });
+    }
   }
 }
 
@@ -7197,6 +7233,17 @@ app.post("/api/portal/account/reactivate", verifyAuthToken, async (req: Authenti
   }
 });
 
+// Express global error middleware for API routes so unexpected errors return JSON instead of crashing
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error("[Express API Error]:", err?.message || err);
+  if (res && !res.headersSent) {
+    const status = typeof err?.status === "number" ? err.status : 500;
+    res.status(status).json({
+      error: err?.message || "Internal server error"
+    });
+  }
+});
+
 // Vite middleware for development vs server static files for production
 async function startServer() {
   const httpServer = http.createServer(app);
@@ -7241,26 +7288,6 @@ if (!process.env.VERCEL) {
 }
 
 export function invokeExpressApp(req: any, res: any): Promise<void> {
-  if (Buffer.isBuffer(req.body)) {
-    const rawStr = req.body.toString("utf-8");
-    if (!req.rawBody) req.rawBody = rawStr;
-    req.body = rawStr;
-  }
-  if (typeof req.body === "string") {
-    if (!req.rawBody) req.rawBody = req.body;
-    const trimmed = req.body.trim();
-    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-      try {
-        req.body = JSON.parse(trimmed);
-      } catch {
-        // Leave body as-is if not valid JSON
-      }
-    }
-  }
-  if (req.body && typeof req.body === "object") {
-    req._body = true;
-  }
-
   return new Promise<void>((resolve) => {
     let settled = false;
     const done = () => {
@@ -7271,8 +7298,58 @@ export function invokeExpressApp(req: any, res: any): Promise<void> {
     if (typeof res?.once === "function") {
       res.once("finish", done);
       res.once("close", done);
+      res.once("error", done);
+    } else if (res && typeof res === "object") {
+      const origEnd = typeof res.end === "function" ? res.end.bind(res) : null;
+      if (origEnd) {
+        res.end = (...args: any[]) => {
+          try {
+            return origEnd(...args);
+          } finally {
+            done();
+          }
+        };
+      }
+      const origJson = typeof res.json === "function" ? res.json.bind(res) : null;
+      if (origJson) {
+        res.json = (...args: any[]) => {
+          try {
+            return origJson(...args);
+          } finally {
+            done();
+          }
+        };
+      }
     }
     try {
+      let currentBody: any;
+      try {
+        currentBody = req.body;
+      } catch {
+        currentBody = undefined;
+      }
+      if (Buffer.isBuffer(currentBody)) {
+        const rawStr = currentBody.toString("utf-8");
+        if (!req.rawBody) req.rawBody = rawStr;
+        req.body = rawStr;
+        currentBody = rawStr;
+      }
+      if (typeof currentBody === "string") {
+        if (!req.rawBody) req.rawBody = currentBody;
+        const trimmed = currentBody.trim();
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+          try {
+            req.body = JSON.parse(trimmed);
+            currentBody = req.body;
+          } catch {
+            // Leave body as-is if not valid JSON
+          }
+        }
+      }
+      if (currentBody && typeof currentBody === "object") {
+        req._body = true;
+      }
+
       (app as any)(req, res, (err: any) => {
         if (err && res && !res.headersSent) {
           res.status(500).json({ error: err?.message || "Internal server error" });

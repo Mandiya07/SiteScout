@@ -37,13 +37,26 @@ export function getGeminiClient(): GoogleGenAI {
 let quotaCooldownUntil = 0;
 const QUOTA_COOLDOWN_MS = 60 * 1000;
 
+function safeErrorToString(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (!error || typeof error !== "object") return String(error ?? "");
+  const msg = typeof (error as any).message === "string" ? (error as any).message : "";
+  const status = (error as any).status ?? (error as any).code ?? "";
+  try {
+    return `${msg} ${status} ${JSON.stringify(error, Object.getOwnPropertyNames(error))}`;
+  } catch {
+    try {
+      return `${msg} ${status} ${String(error)}`;
+    } catch {
+      return msg || String(status) || "Unknown error";
+    }
+  }
+}
+
 export function isQuotaExceededError(error: any): boolean {
   if (!error) return false;
   if (error?.status === 429 || error?.code === 429 || error?.error?.code === 429) return true;
-  const errorStr =
-    typeof error === "string"
-      ? error
-      : `${error?.message || ""} ${error?.status || ""} ${JSON.stringify(error, Object.getOwnPropertyNames(error))}`;
+  const errorStr = safeErrorToString(error);
   return (
     errorStr.includes("Quota exceeded") ||
     errorStr.includes("exceeded your current quota") ||
@@ -80,7 +93,7 @@ export async function generateContentWithRetry(params: any, maxRetries = 2, init
   let delay = initialDelayMs;
   let lastError: any = null;
   const originalModel = params.model || "gemini-4-hydrogen";
-  const candidateModels = [originalModel, "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-2.5-flash"];
+  const candidateModels = [originalModel, "gemini-4-hydrogen", "gemini-3.1-flash-lite"];
   const modelsToTry = Array.from(new Set(candidateModels));
 
   for (const modelName of modelsToTry) {
@@ -110,7 +123,7 @@ export async function generateContentWithRetry(params: any, maxRetries = 2, init
           break; // Switch to next model immediately
         }
 
-        const errorStr = typeof error === "string" ? error : JSON.stringify(error, Object.getOwnPropertyNames(error));
+        const errorStr = safeErrorToString(error);
         const isHighDemand =
           error?.status === 503 ||
           error?.code === 503 ||

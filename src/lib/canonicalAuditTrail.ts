@@ -6,8 +6,8 @@ import {
   AuditActorType,
   PrivilegedAdminAuditEvent
 } from "../types";
-import { db } from "./firebase";
-import { doc, setDoc } from "firebase/firestore";
+import { getApps, getApp } from "firebase/app";
+import { getFirestore, doc, setDoc } from "firebase/firestore";
 import { recordLifecycleAuditEvent } from "./prospectCrm";
 
 /**
@@ -231,9 +231,12 @@ export async function recordCanonicalAuditEvent(
   }
 
   // 6. Firestore Cloud Storage (if available and not in unit testing)
-  if (db && !fullEvent.targetEntity.businessId?.startsWith("demo-") && process.env.NODE_ENV !== "test") {
+  if (!fullEvent.targetEntity.businessId?.startsWith("demo-") && process.env.NODE_ENV !== "test") {
     try {
-      await setDoc(doc(db, "audit_logs", fullEvent.eventId), fullEvent);
+      if (getApps().length > 0) {
+        const activeDb = getFirestore(getApp(), "(default)");
+        await setDoc(doc(activeDb, "audit_logs", fullEvent.eventId), fullEvent);
+      }
     } catch (e) {
       // Non-fatal logging fallback
     }

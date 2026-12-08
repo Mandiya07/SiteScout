@@ -81,7 +81,7 @@
     "api/*.ts": {
       "maxDuration": 60,
       "memory": 1024,
-      "includeFiles": "firebase-applet-config.json"
+      "includeFiles": "{firebase-applet-config.json,api/_server.cjs}"
     }
   }
 }

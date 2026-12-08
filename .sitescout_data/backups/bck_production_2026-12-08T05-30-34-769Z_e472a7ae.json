@@ -1,11 +1,11 @@
 {
-  "backupId": "bck_production_2026-12-07T05-39-57-100Z_b5e11737",
+  "backupId": "bck_production_2026-12-08T05-30-34-769Z_e472a7ae",
   "version": "1.0.0",
   "environment": "production",
-  "createdAt": "2026-12-07T05:39:57.100Z",
+  "createdAt": "2026-12-08T05:30:34.769Z",
   "retentionDays": 90,
-  "retentionExpiryDate": "2027-03-07T05:39:57.100Z",
-  "checksumSha256": "e954b6be2cd3eec191cd9182d1de0706c4c7c13ea0c442fe5cd807c74aa4e1c8",
+  "retentionExpiryDate": "2027-03-08T05:30:34.769Z",
+  "checksumSha256": "4006990de799a74697debe3a9fccdbb602e75c0938bc1f3d8a64a530a86d9ba4",
   "creator": {
     "uid": "admin_auto",
     "displayName": "Automated Backup Daemon",
@@ -57,8 +57,8 @@
         "dealOutcome": "OPEN",
         "userId": "admin_user",
         "ownerId": "admin_user",
-        "createdAt": "2026-12-07T05:39:57.098Z",
-        "updatedAt": "2026-12-07T05:39:57.099Z",
+        "createdAt": "2026-12-08T05:30:34.768Z",
+        "updatedAt": "2026-12-08T05:30:34.768Z",
         "id": "bck_test_biz_01",
         "isDemo": false,
         "dataType": "real",
@@ -74,7 +74,7 @@
       {
         "businessId": "bck_test_biz_01",
         "stage": "WON",
-        "updatedAt": "2026-12-07T05:39:57.099Z"
+        "updatedAt": "2026-12-08T05:30:34.768Z"
       }
     ],
     "websiteProjects": [],

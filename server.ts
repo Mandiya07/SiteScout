@@ -1142,7 +1142,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         country,
         keywords,
         page,
-        pageSize: 12
+        pageSize: 20
       }).then((resOsm) => {
         osmProviderStatus = {
           provider: "OpenStreetMap Overpass/Nominatim",

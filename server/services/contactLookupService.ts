@@ -1205,7 +1205,7 @@ export async function fetchGlobalOsmBusinesses(params: {
       const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&extratags=1&addressdetails=1&limit=25${viewboxParam}&q=${encodeURIComponent(`${term} ${locationQuery}`)}`;
       const res = await safeFetchUrl(url, {
         maxRedirects: 2,
-        timeoutMs: 3200,
+        timeoutMs: 4500,
         maxResponseBodyBytes: 512 * 1024,
         headers: OSM_REQUEST_HEADERS
       });
@@ -1224,7 +1224,7 @@ export async function fetchGlobalOsmBusinesses(params: {
       const url = `https://photon.komoot.io/api/?limit=25${bboxParam}${bias}&q=${encodeURIComponent(qStr)}`;
       const res = await safeFetchUrl(url, {
         maxRedirects: 2,
-        timeoutMs: 3200,
+        timeoutMs: 4500,
         maxResponseBodyBytes: 512 * 1024,
         headers: OSM_REQUEST_HEADERS
       });
@@ -1233,7 +1233,7 @@ export async function fetchGlobalOsmBusinesses(params: {
       return Array.isArray(json?.features) ? json.features : [];
     };
 
-    // Query C: Fast Overpass Mirror Race (best-effort extra tag richness, capped at 3.2s so busy mirrors never stall Vercel)
+    // Query C: Overpass Mirror Race with 9s per-mirror timeout (runs in parallel with Gemini/CIC within Vercel 60s window)
     const runOverpassMirrorRace = async () => {
       if (!geo) return [];
       const ovSouth = Math.max(geo.bbox[0], geo.lat - 0.08);
@@ -1246,30 +1246,51 @@ export async function fetchGlobalOsmBusinesses(params: {
         .slice(0, 2)
         .map((sel) => `  node${sel}(${bboxStr});\n  way${sel}(${bboxStr});`)
         .join("\n");
-      const overpassQl = `[out:json][timeout:3];(\n${unions}\n);out center 30;`;
+      const overpassQl = `[out:json][timeout:8];(\n${unions}\n);out center 50;`;
       const mirrors = [
         "https://overpass-api.de/api/interpreter",
         "https://overpass.kumi.systems/api/interpreter",
         "https://overpass.private.coffee/api/interpreter",
-        "https://lz4.overpass-api.de/api/interpreter"
+        "https://lz4.overpass-api.de/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
       ];
 
-      try {
-        return await Promise.any(
-          mirrors.map(async (base) => {
-            const url = `${base}?data=${encodeURIComponent(overpassQl)}`;
-            const ovRes = await safeFetchUrl(url, {
+      const queryMirror = async (base: string, remainingBudgetMs: number): Promise<any[]> => {
+        const url = `${base}?data=${encodeURIComponent(overpassQl)}`;
+        const startedAt = Date.now();
+        const ovRes = await safeFetchUrl(url, {
+          maxRedirects: 2,
+          timeoutMs: remainingBudgetMs,
+          maxResponseBodyBytes: 1024 * 1024,
+          headers: OSM_REQUEST_HEADERS
+        });
+        if (!ovRes.ok || !ovRes.html) throw new Error(`Overpass ${ovRes.status}`);
+        try {
+          const parsed = JSON.parse(ovRes.html);
+          if (!Array.isArray(parsed?.elements)) throw new Error("Overpass invalid payload");
+          return parsed.elements as any[];
+        } catch (err) {
+          // Retry once quickly if a load-balanced mirror returned a fast XML/HTML worker error
+          const elapsed = Date.now() - startedAt;
+          if (elapsed < 2000 && remainingBudgetMs - elapsed > 2500) {
+            await new Promise((r) => setTimeout(r, 150));
+            const retryRes = await safeFetchUrl(url, {
               maxRedirects: 2,
-              timeoutMs: 3200,
+              timeoutMs: Math.max(2000, remainingBudgetMs - elapsed - 200),
               maxResponseBodyBytes: 1024 * 1024,
               headers: OSM_REQUEST_HEADERS
             });
-            if (!ovRes.ok || !ovRes.html) throw new Error(`Overpass ${ovRes.status}`);
-            const parsed = JSON.parse(ovRes.html);
-            if (!Array.isArray(parsed?.elements)) throw new Error("Overpass invalid payload");
-            return parsed.elements as any[];
-          })
-        );
+            if (retryRes.ok && retryRes.html) {
+              const retryParsed = JSON.parse(retryRes.html);
+              if (Array.isArray(retryParsed?.elements)) return retryParsed.elements as any[];
+            }
+          }
+          throw err;
+        }
+      };
+
+      try {
+        return await Promise.any(mirrors.map((base) => queryMirror(base, 9000)));
       } catch {
         return [];
       }

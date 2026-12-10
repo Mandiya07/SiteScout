@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, Fragment } from "react";
 import { GeneratedSite } from "../types";
 import {
   getCategoryHeroImage,
@@ -12,6 +12,7 @@ import {
 import { normalizePhoneNumber, generateWhatsappLink } from "../lib/formatters";
 import { normalizeWebsiteSchema } from "../lib/websiteSchema";
 import WebsiteNavbar, { WebsitePageId } from "./WebsiteNavbar";
+import CmsModulesPublicSection from "./CmsModulesPublicSection";
 import { 
   Phone, MapPin, MessageSquare, ChevronDown, Check, Sparkles, Wrench, Utensils, HeartPulse, Scale, Briefcase, Home, Camera, Scissors, ShieldCheck,
   GraduationCap, Church, Building2, Zap, TreePine, Trophy, Flag, HeartHandshake, Dumbbell, ShoppingBag, Users,
@@ -77,7 +78,12 @@ function ResilientImage({
 }
 
 export default function WebsiteView({ site: rawSite, forcedViewport }: WebsiteViewProps) {
-  const site = normalizeWebsiteSchema(rawSite);
+  const isClientSuppliedPricing = Boolean(
+    rawSite?.isUserSupplied ||
+      rawSite?.cmsState?.publishedSnapshot ||
+      rawSite?.clientPortalConfig?.lastClientEditAt
+  );
+  const site = normalizeWebsiteSchema(rawSite, null, isClientSuppliedPricing);
   const sectionFallbackImages = getCategorySectionImages(site.category);
   const [activePage, setActivePage] = useState<WebsitePageId>("home");
   const [heroImageSrc, setHeroImageSrc] = useState<string>(() => resolveHeroImageUrl(site));
@@ -89,6 +95,7 @@ export default function WebsiteView({ site: rawSite, forcedViewport }: WebsiteVi
     if (containerRef.current.clientWidth > 0) {
       setContainerWidth(containerRef.current.clientWidth);
     }
+    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
         if (entry.contentRect.width > 0) {
@@ -795,11 +802,39 @@ export default function WebsiteView({ site: rawSite, forcedViewport }: WebsiteVi
         containerWidth={containerWidth}
       />
 
+      {/* Client-Managed Live Announcement Banner (via Client Admin Panel) */}
+      {site.announcement?.active && site.announcement?.message && (
+        <div
+          className="px-4 py-2.5 text-center text-xs font-medium text-white border-b border-black/10"
+          style={{ backgroundColor: site.primaryColor || "#0f172a" }}
+        >
+          <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+            {site.announcement.title && (
+              <span className="font-bold">{site.announcement.title}:</span>
+            )}
+            <span>{site.announcement.message}</span>
+          </div>
+        </div>
+      )}
+
       {/* Main Content Layout */}
       <div className="flex-1 w-full">
         {activePage === 'home' ? (
           <div className="space-y-0">
-            {sectionsOrder.map((sectionId) => renderSection(sectionId))}
+            {sectionsOrder.map((sectionId) => {
+              if (sectionId === "contact") {
+                return (
+                  <Fragment key="contact-with-cms">
+                    <CmsModulesPublicSection site={site} isMobileLayout={isMobileLayout} />
+                    {renderSection("contact")}
+                  </Fragment>
+                );
+              }
+              return renderSection(sectionId);
+            })}
+            {!sectionsOrder.includes("contact") && (
+              <CmsModulesPublicSection site={site} isMobileLayout={isMobileLayout} />
+            )}
           </div>
         ) : (
           <div className="animate-fade-in py-4">
@@ -809,7 +844,12 @@ export default function WebsiteView({ site: rawSite, forcedViewport }: WebsiteVi
                 {sectionsOrder.includes('testimonials') && renderSection('testimonials')}
               </>
             )}
-            {activePage === 'services' && renderSection('services')}
+            {activePage === 'services' && (
+              <>
+                {renderSection('services')}
+                <CmsModulesPublicSection site={site} isMobileLayout={isMobileLayout} />
+              </>
+            )}
             {activePage === 'gallery' && renderSection('gallery')}
             {activePage === 'blog' && renderSection('blog')}
             {activePage === 'contact' && renderSection('contact')}

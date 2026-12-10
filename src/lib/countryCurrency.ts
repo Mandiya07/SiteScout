@@ -43,9 +43,13 @@ const RAW_SUPPORTED_COUNTRIES = [
     cities: ["Mbabane", "Manzini", "Matsapha", "Ezulwini", "Nhlangano", "Siteki", "Pigg's Peak"],
     phonePrefix: "+268 76",
     pricing: {
-      packageName: "Website Package & Mobile Design",
-      packagePrice: 4500,
+      packageName: "SiteScout AI Website Development Package (incl. Client Admin Panel)",
+      packagePrice: 2700,
       hostingPrice: 300,
+      hostingBillingCycle: "monthly" as const,
+      annualHostingPrice: 3300,
+      domainRenewalPrice: 450,
+      domainFirstYearIncluded: true,
       maintenancePrice: 0,
       domainPrice: 0,
       emailPrice: 0,
@@ -56,10 +60,10 @@ const RAW_SUPPORTED_COUNTRIES = [
       isRecurring: true
     },
     partner: {
-      avgDealSize: 4500,
+      avgDealSize: 2700,
       minDealSize: 1500,
       maxDealSize: 20000,
-      stepDealSize: 500,
+      stepDealSize: 300,
       monthlyRetainer: 300,
       minRetainer: 100,
       maxRetainer: 2000,

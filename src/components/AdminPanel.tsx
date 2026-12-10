@@ -21,6 +21,8 @@ import { formatSafeConfigSummary, validateServerConfig } from "../lib/appConfig"
 import { InternalAdminRole, CanonicalAuditEvent, AuditEventCategory, AuditOutcome } from "../types";
 import BetaFeedbackManager from "./BetaFeedbackManager";
 import BetaCohortManager from "./BetaCohortManager";
+import OwnerCmsManager from "./OwnerCmsManager";
+import { GeneratedSite } from "../types";
 
 interface UserItem {
   id: string;
@@ -47,13 +49,21 @@ interface IndustryItem {
 }
 
 interface AdminPanelProps {
-  sites?: any[];
+  sites?: GeneratedSite[];
+  onUpdateSite?: (updatedSite: GeneratedSite) => Promise<any> | void;
+  onCreateClientSite?: (newSite: GeneratedSite) => Promise<any> | void;
+  onOpenClientCms?: (site: GeneratedSite) => void;
 }
 
-export default function AdminPanel({ sites = [] }: AdminPanelProps) {
+export default function AdminPanel({
+  sites = [],
+  onUpdateSite,
+  onCreateClientSite,
+  onOpenClientCms
+}: AdminPanelProps) {
   const { user: authUser } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<"users" | "ai_usage" | "searches" | "websites" | "errors" | "audits" | "config" | "backups" | "beta_issues" | "cohort">("users");
+  const [activeTab, setActiveTab] = useState<"users" | "ai_usage" | "searches" | "websites" | "client_cms" | "errors" | "audits" | "config" | "backups" | "beta_issues" | "cohort">("users");
 
   // Verify Current Operator Identity Server/Domain Side
   const identity = useMemo(() => {
@@ -468,6 +478,7 @@ export default function AdminPanel({ sites = [] }: AdminPanelProps) {
     { id: "ai_usage", label: "AI Usage", icon: Sparkles, perm: "VIEW_SYSTEM_HEALTH" },
     { id: "searches", label: "Business Searches", icon: BarChart3, perm: "VIEW_CRM" },
     { id: "websites", label: "Generated Websites", icon: Layers, perm: "VIEW_PROJECTS" },
+    { id: "client_cms", label: "Client CMS Manager", icon: Briefcase, perm: "VIEW_PROJECTS" },
     { id: "backups", label: "Backup & Recovery", icon: HardDrive, perm: "VIEW_SYSTEM_HEALTH" },
     { id: "beta_issues", label: "Beta Feedback & Issues", icon: AlertCircle, perm: "VIEW_SYSTEM_HEALTH" },
     { id: "cohort", label: "Beta Cohort (10-25)", icon: Users, perm: "VIEW_STAFF_ACCOUNTS" },
@@ -1328,6 +1339,15 @@ export default function AdminPanel({ sites = [] }: AdminPanelProps) {
                 </table>
               </div>
             </div>
+          )}
+
+          {activeTab === "client_cms" && (
+            <OwnerCmsManager
+              sites={sites}
+              onUpdateSite={onUpdateSite}
+              onCreateClientSite={onCreateClientSite}
+              onOpenClientCms={onOpenClientCms}
+            />
           )}
 
           {activeTab === "beta_issues" && (

@@ -159,7 +159,7 @@ export function validateHostname(hostname: string): { valid: boolean; error?: st
  */
 export async function validateUrlForSsrf(
   targetUrl: string
-): Promise<{ safe: boolean; url?: URL; error?: string }> {
+): Promise<{ safe: boolean; url?: URL; error?: string; isDnsFailure?: boolean }> {
   let parsedUrl: URL;
 
   try {
@@ -193,11 +193,40 @@ export async function validateUrlForSsrf(
     return { safe: false, error: "Invalid port number." };
   }
 
-  // DNS Resolution check (resolves hostname to all A and AAAA records)
+  // DNS Resolution check (resolves hostname to all A and AAAA records with transient retry & IPv4 fallback)
   try {
-    const addresses = await dns.promises.lookup(parsedUrl.hostname, { all: true });
+    let addresses: Array<{ address: string; family: number }> = [];
+    let lastLookupErr: any = null;
+
+    try {
+      addresses = await dns.promises.lookup(parsedUrl.hostname, { all: true });
+    } catch (err1: any) {
+      lastLookupErr = err1;
+      // Retry quickly using IPv4-only lookup to avoid AAAA/EDNS timeouts on regional DNS servers
+      await new Promise((r) => setTimeout(r, 120));
+      try {
+        addresses = await dns.promises.lookup(parsedUrl.hostname, { all: true, family: 4 });
+      } catch (err2: any) {
+        lastLookupErr = err2;
+        try {
+          const ipv4s = await dns.promises.resolve4(parsedUrl.hostname);
+          if (Array.isArray(ipv4s) && ipv4s.length > 0) {
+            addresses = ipv4s.map((ip) => ({ address: ip, family: 4 }));
+          }
+        } catch (err3: any) {
+          lastLookupErr = err3 || lastLookupErr;
+        }
+      }
+    }
+
     if (!addresses || addresses.length === 0) {
-      return { safe: false, error: "Failed to resolve domain DNS." };
+      return {
+        safe: false,
+        isDnsFailure: true,
+        error: lastLookupErr
+          ? `DNS lookup failed for host '${parsedUrl.hostname}': ${lastLookupErr.message || lastLookupErr}`
+          : "Failed to resolve domain DNS.",
+      };
     }
 
     for (const record of addresses) {
@@ -209,7 +238,11 @@ export async function validateUrlForSsrf(
       }
     }
   } catch (err: any) {
-    return { safe: false, error: `DNS lookup failed for host '${parsedUrl.hostname}': ${err.message || err}` };
+    return {
+      safe: false,
+      isDnsFailure: true,
+      error: `DNS lookup failed for host '${parsedUrl.hostname}': ${err.message || err}`,
+    };
   }
 
   return { safe: true, url: parsedUrl };
@@ -300,10 +333,11 @@ export async function safeFetchUrl(
   while (redirectCount <= maxRedirects) {
     const ssrfCheck = await validateUrlForSsrf(currentUrl);
     if (!ssrfCheck.safe || !ssrfCheck.url) {
+      const isDnsFailure = Boolean(ssrfCheck.isDnsFailure);
       return {
         ok: false,
-        status: 403,
-        statusText: "Forbidden",
+        status: isDnsFailure ? 502 : 403,
+        statusText: isDnsFailure ? "Bad Gateway" : "Forbidden",
         finalUrl: currentUrl,
         html: "",
         error: ssrfCheck.error || "SSRF validation failed.",

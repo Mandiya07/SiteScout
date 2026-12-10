@@ -283,14 +283,25 @@ export function removeScopedStorageKey(baseKey: string, explicitUid?: string | n
 }
 
 export function assertRecordOwnership(
-  record: { userId?: string | null; ownerId?: string | null } | null | undefined,
+  record: {
+    userId?: string | null;
+    ownerId?: string | null;
+    clientPortalConfig?: { assignedClientUids?: string[] | null } | null;
+  } | null | undefined,
   uid?: string | null,
-  options?: { isAdmin?: boolean }
+  options?: { isAdmin?: boolean; allowAssignedClient?: boolean }
 ): boolean {
   const resolvedUid = normalizeUid(uid);
   if (!resolvedUid) return false;
   if (!record) return true;
   if (options?.isAdmin) return true;
+
+  if (options?.allowAssignedClient) {
+    const assigned = record.clientPortalConfig?.assignedClientUids;
+    if (Array.isArray(assigned) && assigned.some((u) => normalizeUid(u) === resolvedUid)) {
+      return true;
+    }
+  }
 
   const owner = normalizeUid(record.ownerId);
   const user = normalizeUid(record.userId);

@@ -109,7 +109,7 @@ export function getLocalUserSites(uid?: string | null): GeneratedSite[] {
       s &&
       typeof s.id === "string" &&
       !deleted.has(s.id) &&
-      assertRecordOwnership(s, ownerUid)
+      assertRecordOwnership(s, ownerUid, { allowAssignedClient: true })
   );
 }
 
@@ -122,7 +122,7 @@ export function setLocalUserSites(sites: GeneratedSite[], uid: string): void {
       s &&
       typeof s.id === "string" &&
       !deleted.has(s.id) &&
-      assertRecordOwnership(s, ownerUid)
+      assertRecordOwnership(s, ownerUid, { allowAssignedClient: true })
   );
   writeScopedStorageJSON(USER_SITES_BASE_KEY, filtered, ownerUid);
   filtered.forEach((s) => {
@@ -137,7 +137,7 @@ export function getCachedSiteById(siteId: string, uid?: string | null): Generate
   if (deleted.has(siteId)) return null;
 
   const direct = readScopedStorageJSON<GeneratedSite>(`${SITE_ITEM_BASE_PREFIX}${siteId}`, ownerUid);
-  if (direct && assertRecordOwnership(direct, ownerUid)) return direct;
+  if (direct && assertRecordOwnership(direct, ownerUid, { allowAssignedClient: true })) return direct;
 
   const all = getLocalUserSites(ownerUid);
   return all.find((s) => s.id === siteId || s.previewToken === siteId) || null;
@@ -214,7 +214,7 @@ export async function saveWebsiteProject(
     };
   }
 
-  if (!assertRecordOwnership(site, ownerUid)) {
+  if (!assertRecordOwnership(site, ownerUid, { allowAssignedClient: true })) {
     return {
       success: false,
       saveState: "SAVE_FAILED",
@@ -323,6 +323,7 @@ export async function saveWebsiteProject(
   } else if (db && auth?.currentUser && auth.currentUser.uid === ownerUid && !isSimulatedSite) {
     remoteAttempted = true;
     try {
+      const isDirectOwner = preparedSite.ownerId === ownerUid || preparedSite.userId === ownerUid;
       const savedSitePayload: GeneratedSite = {
         ...preparedSite,
         saveState: "SAVED",
@@ -338,7 +339,7 @@ export async function saveWebsiteProject(
         await setDoc(doc(db, "publicPreviews", preparedSite.id), stripUndefined(cleanPreview), { merge: true });
       }
 
-      if (preparedSite.proposal?.id) {
+      if (isDirectOwner && preparedSite.proposal?.id) {
         await setDoc(
           doc(db, "proposals", preparedSite.proposal.id),
           stripUndefined({
@@ -420,12 +421,33 @@ export async function loadUserWebsiteProjects(uid: string): Promise<GeneratedSit
     if (adapter?.loadSites) {
       remoteSites = await adapter.loadSites(ownerUid);
     } else if (db && auth?.currentUser && auth.currentUser.uid === ownerUid) {
-      const q = query(collection(db, "sites"), where("ownerId", "==", ownerUid));
-      const snap = await getDocs(q);
-      snap.forEach((d) => {
+      const qOwned = query(collection(db, "sites"), where("ownerId", "==", ownerUid));
+      const snapOwned = await getDocs(qOwned);
+      const seenIds = new Set<string>();
+      snapOwned.forEach((d) => {
         const s = d.data() as GeneratedSite;
-        if (s && s.id) remoteSites.push(s);
+        if (s && s.id) {
+          seenIds.add(s.id);
+          remoteSites.push(s);
+        }
       });
+
+      try {
+        const qAssigned = query(
+          collection(db, "sites"),
+          where("clientPortalConfig.assignedClientUids", "array-contains", ownerUid)
+        );
+        const snapAssigned = await getDocs(qAssigned);
+        snapAssigned.forEach((d) => {
+          const s = d.data() as GeneratedSite;
+          if (s && s.id && !seenIds.has(s.id)) {
+            seenIds.add(s.id);
+            remoteSites.push(s);
+          }
+        });
+      } catch {
+        // Ignore if assigned client query index or permission is restricted for this session
+      }
     } else {
       return localCached;
     }
@@ -436,13 +458,13 @@ export async function loadUserWebsiteProjects(uid: string): Promise<GeneratedSit
 
   const mergedMap = new Map<string, GeneratedSite>();
   for (const s of remoteSites) {
-    if (!s?.id || deletedSet.has(s.id) || !assertRecordOwnership(s, ownerUid)) continue;
+    if (!s?.id || deletedSet.has(s.id) || !assertRecordOwnership(s, ownerUid, { allowAssignedClient: true })) continue;
     mergedMap.set(s.id, { ...s, saveState: s.saveState || "SAVED" });
   }
 
   // Reconcile any unconfirmed local edits or pending sync items without losing work
   for (const local of localCached) {
-    if (!local?.id || deletedSet.has(local.id) || !assertRecordOwnership(local, ownerUid)) continue;
+    if (!local?.id || deletedSet.has(local.id) || !assertRecordOwnership(local, ownerUid, { allowAssignedClient: true })) continue;
     const draft = getUnconfirmedSiteDraft(local.id, ownerUid);
     const remote = mergedMap.get(local.id) || null;
     if (draft) {

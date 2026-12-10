@@ -157,6 +157,23 @@ import {
   normalizeCompanyKey,
   CIC_DIRECTORY_PAGE_URL
 } from "./server/services/contactLookupService";
+import {
+  listStoredCmsSitesForActor,
+  getCmsSiteForActor,
+  createOrProvisionCmsSite,
+  saveDraftViaCmsService,
+  publishDraftViaCmsService,
+  restoreVersionViaCmsService,
+  uploadMediaViaCmsService,
+  deleteMediaViaCmsService,
+  updateOwnerCmsConfigViaService,
+  findCmsSiteByPreviewToken,
+  hydrateCmsSiteFromCloudIfNeeded,
+  listCmsSitesWithCloudSync,
+  syncCmsSiteWriteToCloud
+} from "./server/services/cmsService";
+import { resolvePublishedSiteProjection } from "./src/lib/cmsModules";
+import { readPublicPreviewFromFirestoreRest } from "./server/services/cmsFirestoreAdapter";
 import { imageAssistant, matchIndustryTaxonomy, INDUSTRY_TAXONOMY } from "./server/image/index.js";
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getFirestore, setLogLevel, doc, getDoc, updateDoc, setDoc, deleteDoc, collection, query, where, getDocs } from "firebase/firestore";
@@ -363,6 +380,7 @@ app.use("/api", globalRateLimiter.createMiddleware("global", 120, 60 * 1000));
 // Firebase Auth Token verification middleware for Express API routes (Micro-Phase 20A-0R)
 interface AuthenticatedRequest extends express.Request {
   user?: AuthenticatedUser;
+  authToken?: string;
 }
 
 const serverSandboxSessions = new Map<string, any>();
@@ -514,6 +532,7 @@ async function verifyAuthToken(req: AuthenticatedRequest, res: express.Response,
     }
 
     req.user = authRes.user;
+    req.authToken = idToken;
     return next();
   } catch {
     return res.status(401).json({ error: "Unauthorized: Token verification failed." });
@@ -1313,7 +1332,16 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           });
           return;
         }
-        // Enrich existing record with verified email, phone, website, social profiles, or official sourceUrl
+        // Enrich existing record with verified address, email, phone, website, social profiles, or official sourceUrl
+        const addrRank = (val: unknown): number => {
+          const s = typeof val === "string" ? val.trim() : "";
+          if (!s) return 0;
+          const parts = s.split(",").map((p) => p.trim()).filter(Boolean);
+          return parts.length * 100 + s.length;
+        };
+        if (addrRank(item.address) > addrRank(existing.address)) {
+          existing.address = String(item.address).trim();
+        }
         if ((!existing.email || !String(existing.email).includes("@")) && item.email) {
           existing.email = item.email;
         }
@@ -1526,6 +1554,9 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         const pipelineBranch = isLiveWebsite ? "BRANCH_A_WEBSITE_AUDITED" : "BRANCH_B_CANDIDATE_VERIFIED";
         const pipelineStage = isLiveWebsite ? "CONFIRMED_REVAMP_PROSPECT" : "GENERATION_READY";
 
+        const fallbackLocation = [city, country].filter(Boolean).join(", ") || locationStr;
+        const resolvedAddress = (typeof b.address === "string" && b.address.trim()) || fallbackLocation;
+
         const deterministicIdentity = resolveDeterministicBusinessId({
           id: b.id,
           sourceId: b.sourceId,
@@ -1533,7 +1564,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           websiteUrl: rawWebUrl,
           sourceUrl: assignedSourceUrl,
           phone: validatedPhone,
-          address: b.address || `${city}, ${country}`,
+          address: resolvedAddress,
           city,
           country,
           isDemo: false
@@ -1545,7 +1576,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           {
             name: b.name,
             category: b.category || category,
-            address: b.address || `${city}, ${country}`,
+            address: resolvedAddress,
             description: b.description
           },
           queryObj
@@ -1554,7 +1585,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
         const quality = detectDataQualityAndConflicts({
           name: b.name,
           category: b.category || category,
-          address: b.address || `${city}, ${country}`,
+          address: resolvedAddress,
           phone: validatedPhone,
           sourceUrl: assignedSourceUrl,
           presence
@@ -1564,7 +1595,7 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           {
             name: b.name,
             category: b.category || category,
-            address: b.address || `${city}, ${country}`,
+            address: resolvedAddress,
             phone: validatedPhone,
             email: cleanEmail,
             rating,
@@ -1576,14 +1607,14 @@ Return ONLY a valid JSON array of 10 to 15 real businesses enclosed in \`\`\`jso
           reviewsCount,
           b.category || category,
           validatedPhone,
-          b.address || `${city}, ${country}`
+          resolvedAddress
         );
 
         const enrichedBiz: any = {
           id: deterministicIdentity.businessId,
           name: b.name || "Local Establishment",
           category: b.category || category,
-          address: b.address || `${city}, ${country}`,
+          address: resolvedAddress,
           phone: validatedPhone,
           email: cleanEmail,
           websiteUrl: hasCandidateUrl ? rawWebUrl : undefined,
@@ -2742,22 +2773,44 @@ async function getSiteRefByToken(token: string) {
 app.get("/api/preview/:token", previewLimiter, async (req, res) => {
   const { token } = req.params;
   const result = await getSiteRefByToken(token);
-  
-  if (!result) {
-    return res.status(404).json({ error: "Preview layout not found or expired" });
-  }
+  const cmsCandidate = isValidPreviewToken(token) ? findCmsSiteByPreviewToken(token) : null;
 
-  if (result.revoked) {
+  if (result?.revoked) {
     const errorMsg = result.expired
       ? "This preview link has expired."
       : "This preview link has been revoked or expired by the business owner.";
     return res.status(410).json({ error: errorMsg });
   }
 
-  const site = result.siteData;
-  const sanitized = sanitizePublicPreview(site as GeneratedSite);
+  const getMs = (obj: any) => {
+    const ts = obj?.cmsState?.publishedAt || obj?.publishing?.lastPublished || obj?.updatedAt || "0";
+    const parsed = Date.parse(ts);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  };
 
-  res.json({ success: true, site: sanitized });
+  let chosenSite: any = result?.siteData || null;
+  if (cmsCandidate && (!chosenSite || getMs(cmsCandidate) >= getMs(chosenSite))) {
+    chosenSite = resolvePublishedSiteProjection(cmsCandidate);
+  } else if (chosenSite?.cmsState?.publishedSnapshot) {
+    chosenSite = resolvePublishedSiteProjection(chosenSite as GeneratedSite);
+  }
+
+  if (!chosenSite && isValidPreviewToken(token)) {
+    const restPreview = await readPublicPreviewFromFirestoreRest(token);
+    if (restPreview) {
+      if (restPreview.revoked === true || restPreview.previewRevoked === true) {
+        return res.status(410).json({ error: "This preview link has been revoked or expired by the business owner." });
+      }
+      chosenSite = restPreview;
+    }
+  }
+
+  if (!chosenSite) {
+    return res.status(404).json({ error: "Preview layout not found or expired" });
+  }
+
+  const sanitized = sanitizePublicPreview(chosenSite as GeneratedSite);
+  return res.json({ success: true, site: sanitized });
 });
 
 // Telemetry Endpoint: Track when a public preview is opened/viewed by a prospective client
@@ -7230,6 +7283,197 @@ app.post("/api/portal/account/reactivate", verifyAuthToken, async (req: Authenti
     return res.json({ success: true, message: "Account reactivated successfully." });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Internal server error" });
+  }
+});
+
+// =========================================================================
+// MICRO-PHASE 21A / 21B: UNIVERSAL CLIENT WEBSITE CMS ROUTES
+// =========================================================================
+
+app.get("/api/cms/sites", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    const sites = await listCmsSitesWithCloudSync(req.user, req.authToken);
+    return res.json({ success: true, sites });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
+  }
+});
+
+app.post("/api/cms/sites", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    const out = createOrProvisionCmsSite(req.body?.site || req.body, req.user);
+    if (out.error || !out.site) {
+      return res.status(out.status).json({ error: out.error || "Unable to provision website." });
+    }
+    await syncCmsSiteWriteToCloud(out.site.id, req.authToken, { syncPublicPreview: true });
+    return res.status(out.status).json({ success: true, site: out.site });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
+  }
+});
+
+app.get("/api/cms/sites/:siteId", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    await hydrateCmsSiteFromCloudIfNeeded(req.params.siteId, req.authToken);
+    const out = getCmsSiteForActor(req.params.siteId, req.user);
+    if (out.error || !out.site) {
+      return res.status(out.status).json({ error: out.error || "Access denied." });
+    }
+    return res.json({ success: true, site: out.site });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
+  }
+});
+
+app.put("/api/cms/sites/:siteId/draft", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    await hydrateCmsSiteFromCloudIfNeeded(req.params.siteId, req.authToken);
+    const {
+      patch,
+      isAutosave,
+      changeSummary,
+      seedSiteIfMissing,
+      expectedUpdatedAt,
+      expectedVersion
+    } = req.body || {};
+    const draftPatch = patch && typeof patch === "object" ? patch : (req.body || {});
+    const out = saveDraftViaCmsService(req.params.siteId, draftPatch, req.user, {
+      isAutosave: Boolean(isAutosave),
+      changeSummary: typeof changeSummary === "string" ? changeSummary : undefined,
+      seedSiteIfMissing: seedSiteIfMissing && typeof seedSiteIfMissing === "object" ? seedSiteIfMissing : undefined,
+      expectedUpdatedAt: typeof expectedUpdatedAt === "string" ? expectedUpdatedAt : undefined,
+      expectedVersion: typeof expectedVersion === "number" && Number.isFinite(expectedVersion) ? expectedVersion : undefined
+    });
+    if (out.error || !out.site) {
+      return res.status(out.status).json({
+        error: out.error || "Failed to save draft.",
+        ...(out.currentVersion ? { currentVersion: out.currentVersion } : {}),
+        ...(out.updatedAt ? { updatedAt: out.updatedAt } : {})
+      });
+    }
+    await syncCmsSiteWriteToCloud(out.site.id, req.authToken, { syncPublicPreview: false });
+    return res.status(out.status).json({
+      success: true,
+      site: out.site,
+      strippedProtectedFields: out.strippedProtectedFields || [],
+      blockedSections: out.blockedSections || []
+    });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
+  }
+});
+
+app.post("/api/cms/sites/:siteId/publish", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    await hydrateCmsSiteFromCloudIfNeeded(req.params.siteId, req.authToken);
+    const { confirmed, publishNote, expectedUpdatedAt, expectedVersion } = req.body || {};
+    const out = publishDraftViaCmsService(req.params.siteId, req.user, {
+      confirmed: Boolean(confirmed),
+      publishNote: typeof publishNote === "string" ? publishNote : undefined,
+      expectedUpdatedAt: typeof expectedUpdatedAt === "string" ? expectedUpdatedAt : undefined,
+      expectedVersion: typeof expectedVersion === "number" && Number.isFinite(expectedVersion) ? expectedVersion : undefined
+    });
+    if (out.error || !out.site) {
+      return res.status(out.status).json({ error: out.error || "Publishing failed." });
+    }
+    await syncCmsSiteWriteToCloud(out.site.id, req.authToken, { syncPublicPreview: true });
+    return res.status(out.status).json({
+      success: true,
+      site: out.site,
+      publishedVersion: out.publishedVersion,
+      publishedAt: out.publishedAt
+    });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
+  }
+});
+
+app.post("/api/cms/sites/:siteId/restore", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    await hydrateCmsSiteFromCloudIfNeeded(req.params.siteId, req.authToken);
+    const targetVersion = Number(req.body?.targetVersion);
+    if (!Number.isFinite(targetVersion) || targetVersion < 1) {
+      return res.status(400).json({ error: "Valid numeric targetVersion is required." });
+    }
+    const publishImmediately = Boolean(req.body?.publishImmediately);
+    const out = restoreVersionViaCmsService(req.params.siteId, targetVersion, req.user, {
+      publishImmediately
+    });
+    if (out.error || !out.site) {
+      return res.status(out.status).json({ error: out.error || "Version restoration failed." });
+    }
+    await syncCmsSiteWriteToCloud(out.site.id, req.authToken, { syncPublicPreview: publishImmediately });
+    return res.status(out.status).json({ success: true, site: out.site });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
+  }
+});
+
+app.post("/api/cms/sites/:siteId/media", verifyAuthToken, fileUploadLimiter, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    await hydrateCmsSiteFromCloudIfNeeded(req.params.siteId, req.authToken);
+    const out = uploadMediaViaCmsService(req.params.siteId, req.body || {}, req.user);
+    if (out.error || !out.asset) {
+      return res.status(out.status).json({ error: out.error || "Media upload rejected." });
+    }
+    if (out.site) {
+      await syncCmsSiteWriteToCloud(out.site.id, req.authToken, { syncPublicPreview: false });
+    }
+    return res.status(out.status).json({
+      success: true,
+      asset: out.asset,
+      deduplicated: Boolean(out.deduplicated),
+      site: out.site
+    });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
+  }
+});
+
+app.delete("/api/cms/sites/:siteId/media/:assetId", verifyAuthToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    await hydrateCmsSiteFromCloudIfNeeded(req.params.siteId, req.authToken);
+    const confirmed = req.body?.confirmed === true || req.query?.confirmed === "true";
+    const out = deleteMediaViaCmsService(req.params.siteId, req.params.assetId, req.user, confirmed);
+    if (out.error || !out.site) {
+      return res.status(out.status).json({ error: out.error || "Failed to delete media asset." });
+    }
+    await syncCmsSiteWriteToCloud(out.site.id, req.authToken, { syncPublicPreview: false });
+    return res.status(out.status).json({ success: true, site: out.site });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
+  }
+});
+
+app.patch("/api/cms/sites/:siteId/owner-config", verifyAuthToken, adminLimiter, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!req.user?.uid) return res.status(401).json({ error: "Authentication required." });
+    await hydrateCmsSiteFromCloudIfNeeded(req.params.siteId, req.authToken);
+    const out = updateOwnerCmsConfigViaService(req.params.siteId, req.body || {}, req.user);
+    if (out.error || !out.site) {
+      return res.status(out.status).json({ error: out.error || "Forbidden." });
+    }
+    await syncCmsSiteWriteToCloud(out.site.id, req.authToken, { syncPublicPreview: false });
+    return res.status(out.status).json({ success: true, site: out.site });
+  } catch (err: any) {
+    const sanitized = sanitizeApiError(err);
+    return res.status(sanitized.status).json(sanitized);
   }
 });
 

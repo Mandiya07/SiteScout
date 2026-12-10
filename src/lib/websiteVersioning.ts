@@ -56,6 +56,7 @@ export function isMaterialChange(prev: Partial<GeneratedSite>, next: Partial<Gen
   if (next.category && next.category !== prev.category) changedFields.push("category");
   if (next.phone && next.phone !== prev.phone) changedFields.push("phone");
   if (next.address && next.address !== prev.address) changedFields.push("address");
+  if (next.whatsappMessage !== undefined && next.whatsappMessage !== prev.whatsappMessage) changedFields.push("whatsappMessage");
   if (next.primaryColor && next.primaryColor !== prev.primaryColor) changedFields.push("primaryColor");
   if (next.fontStyle && next.fontStyle !== prev.fontStyle) changedFields.push("fontStyle");
 
@@ -67,12 +68,45 @@ export function isMaterialChange(prev: Partial<GeneratedSite>, next: Partial<Gen
     if (next.hero.ctaPrimary && next.hero.ctaPrimary !== prev.hero?.ctaPrimary) changedFields.push("hero.ctaPrimary");
   }
 
-  // Services changes
+  // About / business story changes
+  if (next.about) {
+    if (
+      next.about.title !== prev.about?.title ||
+      next.about.history !== prev.about?.history ||
+      next.about.mission !== prev.about?.mission ||
+      next.about.pitch !== prev.about?.pitch ||
+      next.about.imageUrl !== prev.about?.imageUrl
+    ) {
+      changedFields.push("about");
+    }
+  }
+
+  // Services / products changes (titles, descriptions, prices, or count)
   if (next.services) {
-    const prevTitles = (prev.services || []).map(s => s.title).join("|");
-    const nextTitles = next.services.map(s => s.title).join("|");
-    if (prevTitles !== nextTitles) changedFields.push("services.titles");
-    if ((prev.services || []).length !== next.services.length) changedFields.push("services.count");
+    if (JSON.stringify(prev.services || []) !== JSON.stringify(next.services || [])) {
+      changedFields.push("services");
+    }
+  }
+
+  // Gallery / image changes
+  if (next.gallery) {
+    if (JSON.stringify(prev.gallery || []) !== JSON.stringify(next.gallery || [])) {
+      changedFields.push("gallery");
+    }
+  }
+
+  // Contact page details
+  if (next.contactPage) {
+    if (JSON.stringify(prev.contactPage || {}) !== JSON.stringify(next.contactPage || {})) {
+      changedFields.push("contactPage");
+    }
+  }
+
+  // Client announcements
+  if (next.announcement) {
+    if (JSON.stringify(prev.announcement || {}) !== JSON.stringify(next.announcement || {})) {
+      changedFields.push("announcement");
+    }
   }
 
   // Sections order changes
@@ -97,6 +131,7 @@ export function createSiteSnapshot(site: GeneratedSite): Partial<GeneratedSite> 
     category: site.category,
     phone: site.phone,
     address: site.address,
+    whatsappMessage: site.whatsappMessage,
     primaryColor: site.primaryColor,
     secondaryColor: site.secondaryColor,
     accentColor: site.accentColor,
@@ -112,6 +147,7 @@ export function createSiteSnapshot(site: GeneratedSite): Partial<GeneratedSite> 
     testimonials: site.testimonials,
     blog: site.blog,
     contactPage: site.contactPage,
+    announcement: site.announcement,
     sectionsOrder: site.sectionsOrder,
     seo: site.seo,
     previewToken: site.previewToken
@@ -158,7 +194,12 @@ export function applyWebsiteUpdate(
     lastEditedAt: new Date().toISOString()
   };
 
-  const normalized = normalizeWebsiteSchema(merged);
+  const isClientSuppliedPricing = Boolean(
+    merged.isUserSupplied ||
+      merged.cmsState?.publishedSnapshot ||
+      merged.clientPortalConfig?.lastClientEditAt
+  );
+  const normalized = normalizeWebsiteSchema(merged, null, isClientSuppliedPricing);
 
   if (isMaterial) {
     const nextVer = currentVer + 1;

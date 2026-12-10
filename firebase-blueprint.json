@@ -64,6 +64,14 @@
           "type": "string",
           "description": "Sales pipeline status"
         },
+        "clientPortalConfig": {
+          "type": "object",
+          "description": "Multi-tenant client portal email and assignedClientUids bindings"
+        },
+        "cmsState": {
+          "type": "object",
+          "description": "Universal Client CMS draft/live snapshots, version history, media library, and access status"
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",

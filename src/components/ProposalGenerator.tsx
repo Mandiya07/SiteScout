@@ -15,6 +15,10 @@ import {
   getCountryBySymbol
 } from "../lib/countryCurrency";
 import { downloadProposalPdf } from "../lib/pdfExport";
+import {
+  SITESCOUT_STANDARD_PRICING,
+  calculateCustomerLifecycleCosts
+} from "../lib/siteScoutPackages";
 
 interface ProposalGeneratorProps {
   site: GeneratedSite;
@@ -73,38 +77,35 @@ export default function ProposalGenerator({
   // Features checkboxes/toggles
   const [features, setFeatures] = useState<string[]>(
     initialProposal?.features || [
-      "Custom Homepage with Premium Theme Layout",
-      "Specialized Services Deck & Details",
-      "Interactive Google Maps Location Integration",
-      "Secure HTTPS/SSL Certificate Active",
-      "Mobile-Optimized Responsive Header Navigation",
-      "Live Click-to-Call Hotline & WhatsApp Chat",
-      "Structured Callback & Appointment Booking Forms",
-      "Localized Google SEO Metadata Schema Setup"
+      "Professional website design (up to 5 standard pages)",
+      "Mobile-responsive layout with WhatsApp & contact form integration",
+      "Basic SEO setup & first-year domain registration included",
+      "Included Client Admin Panel: manage text, images, services, contacts & announcements",
+      "Controlled editing, reversible version history & private client ownership separation",
+      "Initial deployment and structured handover"
     ]
   );
   const [newFeature, setNewFeature] = useState("");
 
   // Deliverables toggles/items
   const [deliverables, setDeliverables] = useState<string[]>([
-    "Complete ownership of all generated visual layout codes & copy assets",
-    "Active SSL security protocol setup on secure production hosting servers",
-    "Configured custom domains link (e.g. yourbusiness.com)",
-    "Weekly automated database backups & security log monitoring",
-    "2 hours of complimentary design and text copy updates per month"
+    "Website hosting, active SSL certificate & uptime monitoring",
+    "Technical troubleshooting, hosting infrastructure maintenance & website access assistance",
+    "Basic backup and recovery arrangements with reversible version history",
+    "Self-service Client Admin Panel included as standard on every website"
   ]);
   const [newDeliverable, setNewDeliverable] = useState("");
 
   // Terms and conditions
   const [contractTerms, setContractTerms] = useState(
     initialProposal?.terms?.split("\n\n---TERMS---\n")[1] ||
-    `1. Retainer & Payment Terms: Client agrees to pay a 50% upfront deposit to secure the development slot and launch asset collation. The remaining 50% balance is due immediately upon layout sign-off and design approval, prior to mapping and activating custom domain endpoints.
+    `1. Website Development (Once-Off): Includes professional website design, up to 5 standard pages, mobile-responsive layout, WhatsApp & contact form integration, basic SEO setup, first-year domain registration, Client Admin Panel, and initial deployment and handover. Client agrees to pay a 50% deposit upfront and 50% upon handover.
 
-2. Intellectual Property Rights: Upon final payment clearance, all proprietary visual layouts, copyright copywriting, digital assets, and customized code templates are fully transferred to the sole ownership of the Client.
+2. Hosting & Technical Support (Monthly or Optional Annual Prepaid): Clients may pay E300/month (E3,600 annually) or opt for prepaid annual hosting at E3,300/year (a E300 annual discount). Annual prepaid billing is optional, never compulsory. Covers website hosting, SSL certificate, uptime monitoring, technical troubleshooting, hosting infrastructure maintenance, access assistance, and basic backup & recovery.
 
-3. SLA Maintenance Support: The monthly recurring support SLA covers secure high-speed CDN website hosting, automated SSL certificate renewals, weekly complete database backups, and up to 2 hours of monthly text or layout updates.
+3. Separate Domain Renewal (Year 2+): First-year domain registration is included with Website Development. From Year 2 onward, domain renewal is billed separately from hosting for full transparency (starting at E450/year, adjusted to the actual domain extension and registrar renewal rate).
 
-4. Client Commitments: Client agrees to supply high-resolution logos, professional license credentials, staff images, and custom copy preferences. Delays in supplying assets will extend delivery timelines proportionally.`
+4. Client Website Administration (Included Standard Feature): Every SiteScout AI website includes self-service administration for text, images/galleries, services/products, contacts, and announcements — protected by controlled editing, version history rollback, and ownership separation.`
   );
 
   // Payment details
@@ -149,25 +150,23 @@ export default function ProposalGenerator({
     );
     setFeatures(
       freshProposal?.features || [
-        "Custom Homepage with Premium Theme Layout",
-        "Specialized Services Deck & Details",
-        "Interactive Google Maps Location Integration",
-        "Secure HTTPS/SSL Certificate Active",
-        "Mobile-Optimized Responsive Header Navigation",
-        "Live Click-to-Call Hotline & WhatsApp Chat",
-        "Structured Callback & Appointment Booking Forms",
-        "Localized Google SEO Metadata Schema Setup"
+        "Professional website design (up to 5 standard pages)",
+        "Mobile-responsive layout with WhatsApp & contact form integration",
+        "Basic SEO setup & first-year domain registration included",
+        "Included Client Admin Panel: manage text, images, services, contacts & announcements",
+        "Controlled editing, reversible version history & private client ownership separation",
+        "Initial deployment and structured handover"
       ]
     );
     setContractTerms(
       freshProposal?.terms?.split("\n\n---TERMS---\n")[1] ||
-      `1. Retainer & Payment Terms: Client agrees to pay a 50% upfront deposit to secure the development slot and launch asset collation. The remaining 50% balance is due immediately upon layout sign-off and design approval, prior to mapping and activating custom domain endpoints.
+      `1. Website Development (Once-Off): Includes professional website design, up to 5 standard pages, mobile-responsive layout, WhatsApp & contact form integration, basic SEO setup, first-year domain registration, Client Admin Panel, and initial deployment and handover. Client agrees to pay a 50% deposit upfront and 50% upon handover.
 
-2. Intellectual Property Rights: Upon final payment clearance, all proprietary visual layouts, copyright copywriting, digital assets, and customized code templates are fully transferred to the sole ownership of the Client.
+2. Hosting & Technical Support (Monthly or Optional Annual Prepaid): Clients may pay E300/month (E3,600 annually) or opt for prepaid annual hosting at E3,300/year (a E300 annual discount). Annual prepaid billing is optional, never compulsory. Covers website hosting, SSL certificate, uptime monitoring, technical troubleshooting, hosting infrastructure maintenance, access assistance, and basic backup & recovery.
 
-3. SLA Maintenance Support: The monthly recurring support SLA covers secure high-speed CDN website hosting, automated SSL certificate renewals, weekly complete database backups, and up to 2 hours of monthly text or layout updates.
+3. Separate Domain Renewal (Year 2+): First-year domain registration is included with Website Development. From Year 2 onward, domain renewal is billed separately from hosting for full transparency (starting at E450/year, adjusted to the actual domain extension and registrar renewal rate).
 
-4. Client Commitments: Client agrees to supply high-resolution logos, professional license credentials, staff images, and custom copy preferences. Delays in supplying assets will extend delivery timelines proportionally.`
+4. Client Website Administration (Included Standard Feature): Every SiteScout AI website includes self-service administration for text, images/galleries, services/products, contacts, and announcements — protected by controlled editing, version history rollback, and ownership separation.`
     );
   }, [site.id, site.businessName]);
 
@@ -376,6 +375,25 @@ export default function ProposalGenerator({
 
   const setupTotal = calculateSetupTotal();
   const monthlyTotal = calculateMonthlyTotal();
+  const hostingBillingCycle = pricing.hostingBillingCycle || "monthly";
+  const annualHostingFee = pricing.annualHostingPrice ?? 3300;
+  const domainRenewalFee = pricing.domainRenewalPrice ?? 450;
+  const firstYearDomainIncluded = pricing.domainFirstYearIncluded !== false;
+  const lifecycleCosts = calculateCustomerLifecycleCosts({
+    developmentFee: pricing.packagePrice || 0,
+    monthlyHostingFee: pricing.hostingPrice || 0,
+    annualPrepaidHostingFee: annualHostingFee,
+    domainRenewalFee,
+    firstYearDomainIncluded,
+    hostingBillingCycle,
+    optionalMonthlyExtras: (pricing.maintenancePrice || 0) + (pricing.supportMonthlyPrice || 0),
+    optionalOneOffExtras:
+      (pricing.domainPrice || 0) +
+      (pricing.emailPrice || 0) +
+      (pricing.seoPrice || 0) +
+      (pricing.gbpOtpPrice || 0) +
+      (pricing.logoPrice || 0)
+  });
   const depositAmt = (setupTotal / 2).toFixed(2);
 
   // Keep dynamic fields up to date with template calculations and country currency
@@ -652,30 +670,73 @@ export default function ProposalGenerator({
                   {currencySymbol}{activeCountry.defaultPricing.packagePrice.toLocaleString()} Setup • {currencySymbol}{activeCountry.defaultPricing.hostingPrice.toLocaleString()}/mo Hosting
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setPricing({
-                    ...activeCountry.defaultPricing,
-                    emailPrice: 0,
-                    seoPrice: 0,
-                    gbpOtpPrice: 0,
-                    logoPrice: 0,
-                    supportMonthlyPrice: 0
-                  });
-                  setSelectedCountryCode(activeCountry.countryCode);
-                  setCurrencySymbol(activeCountry.currencySymbol);
-                }}
-                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-[10px] transition-all cursor-pointer shrink-0 shadow-xs flex items-center gap-1"
-              >
-                <RefreshCw className="h-3 w-3" />
-                <span>Apply {activeCountry.currencyCode}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPricing({ ...SITESCOUT_STANDARD_PRICING });
+                    setSelectedCountryCode("SZ");
+                    setCurrencySymbol("E");
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-slate-700 text-white font-bold text-[10px] transition-all cursor-pointer shrink-0"
+                >
+                  Apply SiteScout E2,700 + E300
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPricing({
+                      ...activeCountry.defaultPricing,
+                      emailPrice: 0,
+                      seoPrice: 0,
+                      gbpOtpPrice: 0,
+                      logoPrice: 0,
+                      supportMonthlyPrice: 0
+                    });
+                    setSelectedCountryCode(activeCountry.countryCode);
+                    setCurrencySymbol(activeCountry.currencySymbol);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-[10px] transition-all cursor-pointer shrink-0 shadow-xs flex items-center gap-1"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>Apply {activeCountry.currencyCode}</span>
+                </button>
+              </div>
             </div>
             
             <div className="space-y-4">
               <div>
-                <label className="text-[10px] font-bold text-slate-500 block mb-1">Website Design ({currencySymbol})</label>
+                <label className="text-[10px] font-bold text-slate-500 block mb-1.5">Hosting Payment Option (Optional Annual Discount)</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handlePriceChange("hostingBillingCycle", "monthly")}
+                    className={`rounded-xl border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                      hostingBillingCycle === "monthly"
+                        ? "border-blue-600 bg-blue-50/70 text-blue-900 dark:border-blue-500 dark:bg-blue-950/40 dark:text-blue-200 font-bold"
+                        : "border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300"
+                    }`}
+                  >
+                    <span className="block">Monthly Billing</span>
+                    <span className="text-[10px] font-mono opacity-80">{currencySymbol}{(pricing.hostingPrice || 0).toLocaleString()}/mo ({currencySymbol}{lifecycleCosts.annualHostingOnMonthlyPlan.toLocaleString()}/yr)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePriceChange("hostingBillingCycle", "annual")}
+                    className={`rounded-xl border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                      hostingBillingCycle === "annual"
+                        ? "border-emerald-600 bg-emerald-50/70 text-emerald-900 dark:border-emerald-500 dark:bg-emerald-950/40 dark:text-emerald-200 font-bold"
+                        : "border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300"
+                    }`}
+                  >
+                    <span className="block">Annual Prepaid (Optional)</span>
+                    <span className="text-[10px] font-mono opacity-80">{currencySymbol}{annualHostingFee.toLocaleString()}/yr (Save {currencySymbol}{lifecycleCosts.annualPrepaidSavings.toLocaleString()})</span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[10px] font-bold text-slate-500 block mb-1">Website Development Once-Off ({currencySymbol})</label>
                 <input
                   type="number"
                   value={pricing.packagePrice}
@@ -684,35 +745,57 @@ export default function ProposalGenerator({
                 />
               </div>
 
-              <div>
-                <label className="text-[10px] font-bold text-slate-500 block mb-1">Domain Setup ({currencySymbol})</label>
-                <input
-                  type="number"
-                  value={pricing.domainPrice}
-                  onChange={(e) => handlePriceChange("domainPrice", Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950 text-slate-850 dark:text-white font-mono font-bold focus:ring-1 focus:ring-blue-500 outline-none"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 block mb-1">Monthly Hosting ({currencySymbol}/mo)</label>
+                  <input
+                    type="number"
+                    value={pricing.hostingPrice}
+                    onChange={(e) => handlePriceChange("hostingPrice", Number(e.target.value))}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950 text-slate-850 dark:text-white font-mono font-bold focus:ring-1 focus:ring-blue-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 block mb-1">Annual Hosting Prepaid ({currencySymbol}/yr)</label>
+                  <input
+                    type="number"
+                    value={annualHostingFee}
+                    onChange={(e) => handlePriceChange("annualHostingPrice", Number(e.target.value))}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950 text-slate-850 dark:text-white font-mono font-bold focus:ring-1 focus:ring-blue-500 outline-none"
+                  />
+                </div>
               </div>
 
-              <div>
-                <label className="text-[10px] font-bold text-slate-500 block mb-1">Hosting ({currencySymbol} / month)</label>
-                <input
-                  type="number"
-                  value={pricing.hostingPrice}
-                  onChange={(e) => handlePriceChange("hostingPrice", Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950 text-slate-850 dark:text-white font-mono font-bold focus:ring-1 focus:ring-blue-500 outline-none"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 block mb-1">Domain Renewal Year 2+ ({currencySymbol}/yr)</label>
+                  <input
+                    type="number"
+                    value={domainRenewalFee}
+                    onChange={(e) => handlePriceChange("domainRenewalPrice", Number(e.target.value))}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950 text-slate-850 dark:text-white font-mono font-bold focus:ring-1 focus:ring-blue-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 block mb-1">Optional Maintenance ({currencySymbol}/mo)</label>
+                  <input
+                    type="number"
+                    value={pricing.maintenancePrice}
+                    onChange={(e) => handlePriceChange("maintenancePrice", Number(e.target.value))}
+                    className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950 text-slate-850 dark:text-white font-mono font-bold focus:ring-1 focus:ring-blue-500 outline-none"
+                  />
+                </div>
               </div>
 
-              <div>
-                <label className="text-[10px] font-bold text-slate-500 block mb-1">Optional Maintenance ({currencySymbol} / month)</label>
+              <label className="flex items-center gap-2 text-[11px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer">
                 <input
-                  type="number"
-                  value={pricing.maintenancePrice}
-                  onChange={(e) => handlePriceChange("maintenancePrice", Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950 text-slate-850 dark:text-white font-mono font-bold focus:ring-1 focus:ring-blue-500 outline-none"
+                  type="checkbox"
+                  checked={firstYearDomainIncluded}
+                  onChange={(e) => handlePriceChange("domainFirstYearIncluded", e.target.checked)}
+                  className="rounded border-slate-300"
                 />
-              </div>
+                <span>Include Year 1 domain registration in Website Development (E450/yr is a starting renewal rate, adjustable per domain extension)</span>
+              </label>
             </div>
           </div>
 
@@ -806,38 +889,72 @@ export default function ProposalGenerator({
                     {pricing.packagePrice > 0 && (
                       <tr>
                         <td className="p-3">
-                          <p className="font-extrabold text-slate-900 dark:text-white">Website Design</p>
-                          <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">High-fidelity custom-designed homepage layout, optimized for local search, mobile theme integration, and high conversion.</p>
+                          <p className="font-extrabold text-slate-900 dark:text-white">1. Website development</p>
+                          <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">Professional website design, up to 5 standard pages, mobile-responsive layout, WhatsApp &amp; contact form integration, basic SEO setup, first-year domain registration, Client admin panel, initial deployment and handover.</p>
                         </td>
-                        <td className="p-3 text-center text-slate-500 uppercase text-[9px]">One-Off Setup</td>
+                        <td className="p-3 text-center text-slate-500 uppercase text-[9px]">Once-Off</td>
                         <td className="p-3 text-right font-mono font-bold">{currencySymbol}{pricing.packagePrice.toLocaleString()}</td>
                       </tr>
                     )}
                     {pricing.domainPrice > 0 && (
                       <tr>
                         <td className="p-3">
-                          <p className="font-extrabold text-slate-900 dark:text-white">Domain Setup</p>
-                          <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">Custom domain name registration, configuration, and linkage with modern SSL padlock security.</p>
+                          <p className="font-extrabold text-slate-900 dark:text-white">Additional Domain Setup</p>
+                          <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">Optional additional custom domain registration and DNS linkage.</p>
                         </td>
-                        <td className="p-3 text-center text-slate-500 uppercase text-[9px]">One-Off Setup</td>
+                        <td className="p-3 text-center text-slate-500 uppercase text-[9px]">Once-Off</td>
                         <td className="p-3 text-right font-mono font-bold">{currencySymbol}{pricing.domainPrice.toLocaleString()}</td>
                       </tr>
                     )}
                     {pricing.hostingPrice > 0 && (
                       <tr>
                         <td className="p-3">
-                          <p className="font-extrabold text-slate-900 dark:text-white">Hosting</p>
-                          <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">SSL secure server encryption, ultra-low latency CDN edge serving, and automated daily performance diagnostics.</p>
+                          <p className="font-extrabold text-slate-900 dark:text-white">2. Website hosting &amp; technical support</p>
+                          <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">
+                            {hostingBillingCycle === "annual"
+                              ? `Annual prepaid hosting (saves ${currencySymbol}${lifecycleCosts.annualPrepaidSavings.toLocaleString()} compared to ${currencySymbol}${pricing.hostingPrice.toLocaleString()}/month).`
+                              : `Flexible monthly hosting (${currencySymbol}${lifecycleCosts.annualHostingOnMonthlyPlan.toLocaleString()}/year). Optional annual prepaid plan available at ${currencySymbol}${annualHostingFee.toLocaleString()}/year.`}{" "}
+                            Covers hosting, SSL, uptime monitoring, troubleshooting, infrastructure maintenance, access assistance, and backups.
+                          </p>
                         </td>
-                        <td className="p-3 text-center text-slate-500 uppercase text-[9px]">Monthly Recurring</td>
-                        <td className="p-3 text-right font-mono font-bold">{currencySymbol}{pricing.hostingPrice.toLocaleString()} / month</td>
+                        <td className="p-3 text-center text-slate-500 uppercase text-[9px]">
+                          {hostingBillingCycle === "annual" ? "Annual Prepaid" : "Monthly Recurring"}
+                        </td>
+                        <td className="p-3 text-right font-mono font-bold">
+                          {hostingBillingCycle === "annual"
+                            ? `${currencySymbol}${annualHostingFee.toLocaleString()} / year`
+                            : `${currencySymbol}${pricing.hostingPrice.toLocaleString()} / month`}
+                        </td>
                       </tr>
                     )}
+                    <tr>
+                      <td className="p-3">
+                        <p className="font-extrabold text-slate-900 dark:text-white">3. Domain renewal (separate from hosting)</p>
+                        <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">
+                          {firstYearDomainIncluded ? "First-year domain registration is included." : "Billed annually starting Year 1."}{" "}
+                          Starting renewal rate shown below is a suggested baseline and adjusts to the actual domain extension and registrar price.
+                        </p>
+                      </td>
+                      <td className="p-3 text-center text-slate-500 uppercase text-[9px]">
+                        {firstYearDomainIncluded ? "Included Yr 1 • Annual Yr 2+" : "Annual Recurring"}
+                      </td>
+                      <td className="p-3 text-right font-mono font-bold">
+                        {currencySymbol}{domainRenewalFee.toLocaleString()} / year (Yr 2+)
+                      </td>
+                    </tr>
+                    <tr>
+                      <td className="p-3">
+                        <p className="font-extrabold text-slate-900 dark:text-white">4. Client website administration</p>
+                        <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">Self-service Client Admin Panel to manage text &amp; business info, images &amp; galleries, services &amp; products, contact details, and announcements — protected by controlled editing, version history, and ownership separation.</p>
+                      </td>
+                      <td className="p-3 text-center text-emerald-600 dark:text-emerald-400 font-bold uppercase text-[9px]">Included</td>
+                      <td className="p-3 text-right font-mono font-bold text-emerald-600 dark:text-emerald-400">Included</td>
+                    </tr>
                     {pricing.maintenancePrice > 0 && (
                       <tr>
                         <td className="p-3">
-                          <p className="font-extrabold text-slate-900 dark:text-white">Optional Maintenance</p>
-                          <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">Continuous text updates, weekly safety database backups, security patch updates, and direct support SLA.</p>
+                          <p className="font-extrabold text-slate-900 dark:text-white">Optional Managed Retainer</p>
+                          <p className="text-[10px] text-slate-400 dark:text-slate-500 font-normal mt-0.5">Dedicated agency hands-on updates beyond client self-service administration.</p>
                         </td>
                         <td className="p-3 text-center text-slate-500 uppercase text-[9px]">Monthly Recurring</td>
                         <td className="p-3 text-right font-mono font-bold">{currencySymbol}{pricing.maintenancePrice.toLocaleString()} / month</td>
@@ -847,21 +964,41 @@ export default function ProposalGenerator({
                 </table>
               </div>
 
-              {/* Cost Totals block */}
-              <div className="rounded-xl bg-slate-50 p-4 border border-slate-150 dark:bg-slate-950 dark:border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4">
-                <div className="text-left">
-                  <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Investment Totals Summary</span>
-                  <p className="text-[10px] text-slate-500 mt-0.5">All quotes are subject to final agreement of scope.</p>
-                </div>
-                <div className="flex items-center gap-5 text-right">
-                  <div>
-                    <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Total Setup (One-Off)</span>
-                    <p className="text-lg font-black text-slate-900 dark:text-white font-mono">{currencySymbol}{setupTotal.toLocaleString()}</p>
+              {/* Cost Totals block: Clear Year 1 vs Year 2+ Breakdown */}
+              <div className="rounded-xl bg-slate-50 p-4 border border-slate-150 dark:bg-slate-950 dark:border-slate-800 space-y-3">
+                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                  <div className="text-left">
+                    <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Investment Totals Summary</span>
+                    <p className="text-[10px] text-slate-500 mt-0.5">
+                      Domain registration kept separate from hosting for transparency. Annual prepaid hosting is optional.
+                    </p>
                   </div>
-                  <div className="border-l border-slate-200 h-8 dark:border-slate-800" />
-                  <div>
-                    <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Monthly Recurring</span>
-                    <p className="text-lg font-black text-blue-600 dark:text-blue-400 font-mono">{currencySymbol}{monthlyTotal.toLocaleString()} / month</p>
+                  <div className="flex flex-wrap items-center gap-4 text-right">
+                    <div>
+                      <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Setup (Once-Off)</span>
+                      <p className="text-base font-black text-slate-900 dark:text-white font-mono">{currencySymbol}{setupTotal.toLocaleString()}</p>
+                    </div>
+                    <div className="border-l border-slate-200 h-8 dark:border-slate-800" />
+                    <div>
+                      <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">
+                        {hostingBillingCycle === "annual" ? "Annual Hosting" : "Monthly Hosting"}
+                      </span>
+                      <p className="text-base font-black text-blue-600 dark:text-blue-400 font-mono">
+                        {hostingBillingCycle === "annual"
+                          ? `${currencySymbol}${annualHostingFee.toLocaleString()} / yr`
+                          : `${currencySymbol}${monthlyTotal.toLocaleString()} / mo`}
+                      </p>
+                    </div>
+                    <div className="border-l border-slate-200 h-8 dark:border-slate-800" />
+                    <div>
+                      <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Year 1 Total</span>
+                      <p className="text-base font-black text-slate-900 dark:text-white font-mono">{currencySymbol}{lifecycleCosts.selectedYear1Total.toLocaleString()}</p>
+                    </div>
+                    <div className="border-l border-slate-200 h-8 dark:border-slate-800" />
+                    <div>
+                      <span className="text-[9px] font-extrabold text-slate-400 uppercase tracking-wider block">Year 2+ Annual</span>
+                      <p className="text-base font-black text-emerald-600 dark:text-emerald-400 font-mono">{currencySymbol}{lifecycleCosts.selectedYear2PlusAnnualTotal.toLocaleString()} / yr</p>
+                    </div>
                   </div>
                 </div>
               </div>

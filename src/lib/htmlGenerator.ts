@@ -7,6 +7,7 @@ import {
 } from "./heroImages";
 import { normalizePhoneNumber, generateWhatsappLink } from "./formatters";
 import { normalizeWebsiteSchema } from "./websiteSchema";
+import { getEnabledModulesForSite, resolvePublishedSiteProjection } from "./cmsModules";
 
 /**
  * Escapes HTML characters to prevent XSS in generated static HTML.
@@ -76,7 +77,20 @@ function getLogoIconSvg(iconId?: string, color: string = "#2563eb"): string {
  * Generates production-grade, responsive static HTML matching WebsiteView.tsx with 1:1 visual parity.
  */
 export function generateStaticHtml(rawSite: any): string {
-  const site = normalizeWebsiteSchema(rawSite);
+  const liveProjection = rawSite?.cmsState ? resolvePublishedSiteProjection(rawSite) : rawSite;
+  const isPricingVerified = Boolean(
+    liveProjection?.isUserSupplied ||
+      liveProjection?.cmsState?.publishedSnapshot ||
+      liveProjection?.clientPortalConfig?.lastClientEditAt
+  );
+  const site = normalizeWebsiteSchema(liveProjection, null, isPricingVerified);
+  const announcement = liveProjection?.announcement;
+  const cmsPages = Array.isArray(liveProjection?.cmsState?.pages) ? liveProjection.cmsState.pages : [];
+  const isNavPageVisible = (pageId: string): boolean => {
+    if (cmsPages.length === 0) return true;
+    const match = cmsPages.find((p: any) => p.id === pageId || p.slug === pageId);
+    return match ? match.visible !== false : true;
+  };
   const businessName = escapeHtml(site.businessName || "Local Business");
   const rawPhoneStr = (site.phone || "").trim();
   const phone = rawPhoneStr && !["unlisted", "none", "n/a", "not available"].includes(rawPhoneStr.toLowerCase()) ? escapeHtml(rawPhoneStr) : "";
@@ -524,6 +538,274 @@ export function generateStaticHtml(rawSite: any): string {
     </section>
   `;
 
+  // Category-Specific CMS Modules Section
+  const renderCategoryModules = () => {
+    const enabledModules = getEnabledModulesForSite(liveProjection || site);
+    const categoryData = liveProjection?.cmsState?.categoryData || site.cmsState?.categoryData;
+    if (!categoryData || enabledModules.length === 0) return "";
+    const enabledIds = new Set(enabledModules.map((m) => m.id));
+    const blocks: string[] = [];
+
+    if (enabledIds.has("restaurant_menu") && categoryData.restaurantMenu?.items?.length) {
+      const items = categoryData.restaurantMenu.items.filter((it: any) => it.available !== false);
+      if (items.length > 0) {
+        blocks.push(`
+          <div id="module-menu" class="space-y-6">
+            <div class="border-b border-slate-200/80 pb-3 text-left">
+              <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">Menu Highlights</span>
+              <h3 class="text-xl sm:text-2xl font-bold ${fontClass}" style="color: ${primaryColor}">Signature Dishes &amp; Pricing</h3>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              ${items.map((item: any) => `
+                <div class="rounded-xl border border-slate-200/80 bg-white overflow-hidden shadow-xs text-left flex flex-col">
+                  ${item.imageUrl ? `<div class="h-40 w-full overflow-hidden bg-slate-100"><img src="${sanitizeUrl(item.imageUrl)}" alt="${escapeHtml(item.name)}" loading="lazy" class="w-full h-full object-cover" referrerpolicy="no-referrer" /></div>` : ""}
+                  <div class="p-4 space-y-1.5 flex-1">
+                    <div class="flex items-start justify-between gap-2">
+                      <h4 class="text-sm font-bold text-slate-900">${escapeHtml(item.name)}</h4>
+                      ${item.price ? `<span class="text-xs font-extrabold whitespace-nowrap" style="color: ${primaryColor}">${escapeHtml(item.price)}</span>` : ""}
+                    </div>
+                    <p class="text-[11px] font-semibold uppercase tracking-wide text-slate-400">${escapeHtml(item.category)}${item.dietaryTag ? ` &bull; ${escapeHtml(item.dietaryTag)}` : ""}</p>
+                    ${item.description ? `<p class="text-xs text-slate-600 leading-relaxed">${escapeHtml(item.description)}</p>` : ""}
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `);
+      }
+    }
+
+    if (enabledIds.has("hospitality_rooms") && categoryData.hospitalityRooms?.rooms?.length) {
+      const facilities = Array.isArray(categoryData.hospitalityRooms.facilities) ? categoryData.hospitalityRooms.facilities : [];
+      blocks.push(`
+        <div id="module-rooms" class="space-y-6">
+          <div class="border-b border-slate-200/80 pb-3 text-left">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">Accommodation</span>
+            <h3 class="text-xl sm:text-2xl font-bold ${fontClass}" style="color: ${primaryColor}">Rooms, Suites &amp; Guest Facilities</h3>
+            ${facilities.length > 0 ? `<p class="text-xs text-slate-600 mt-1">Guest Facilities: ${escapeHtml(facilities.join(" • "))}</p>` : ""}
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            ${categoryData.hospitalityRooms.rooms.map((room: any) => `
+              <div class="rounded-xl border border-slate-200/80 bg-white overflow-hidden shadow-xs text-left flex flex-col">
+                ${room.imageUrl ? `<div class="h-44 w-full overflow-hidden bg-slate-100"><img src="${sanitizeUrl(room.imageUrl)}" alt="${escapeHtml(room.name)}" loading="lazy" class="w-full h-full object-cover" referrerpolicy="no-referrer" /></div>` : ""}
+                <div class="p-4 space-y-2 flex-1">
+                  <div class="flex items-start justify-between gap-2">
+                    <h4 class="text-sm font-bold text-slate-900">${escapeHtml(room.name)}</h4>
+                    ${room.rateNote ? `<span class="text-xs font-bold shrink-0" style="color: ${primaryColor}">${escapeHtml(room.rateNote)}</span>` : ""}
+                  </div>
+                  ${room.capacity ? `<p class="text-[11px] font-medium text-slate-500">${escapeHtml(room.capacity)}</p>` : ""}
+                  <p class="text-xs text-slate-600 leading-relaxed">${escapeHtml(room.description)}</p>
+                  ${Array.isArray(room.amenities) && room.amenities.length > 0 ? `<p class="text-[11px] text-slate-500 pt-1 border-t border-slate-100">Includes: ${escapeHtml(room.amenities.join(", "))}</p>` : ""}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `);
+    }
+
+    if (enabledIds.has("school_academics") && categoryData.schoolAcademics && (categoryData.schoolAcademics.programmes?.length || categoryData.schoolAcademics.notices?.length)) {
+      const sa = categoryData.schoolAcademics;
+      blocks.push(`
+        <div id="module-school" class="space-y-6 text-left">
+          <div class="border-b border-slate-200/80 pb-3">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">Academics &amp; Admissions</span>
+            <h3 class="text-xl sm:text-2xl font-bold ${fontClass}" style="color: ${primaryColor}">Programmes, Admissions &amp; School Notices</h3>
+          </div>
+          <div class="rounded-xl border border-slate-200/80 bg-white p-5 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h4 class="text-sm font-bold text-slate-900">Admissions Information</h4>
+              <span class="text-[11px] font-bold px-2.5 py-0.5 rounded" style="background-color: ${sa.admissionsOpen ? `${accentColor}15` : "#f1f5f9"}; color: ${sa.admissionsOpen ? accentColor : "#475569"}">
+                ${sa.admissionsOpen ? "Admissions Open" : "Enquiries Only"}${sa.applicationDeadline ? ` &bull; Deadline: ${escapeHtml(sa.applicationDeadline)}` : ""}
+              </span>
+            </div>
+            <p class="text-xs sm:text-sm text-slate-600 leading-relaxed">${escapeHtml(sa.admissionsInfo)}</p>
+          </div>
+          ${sa.programmes?.length ? `
+            <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              ${sa.programmes.map((prog: any) => `
+                <div class="rounded-xl border border-slate-200/80 bg-white p-4 space-y-1.5">
+                  <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">${escapeHtml(prog.level)}</span>
+                  <h5 class="text-sm font-bold text-slate-900">${escapeHtml(prog.name)}</h5>
+                  <p class="text-xs text-slate-600 leading-relaxed">${escapeHtml(prog.summary)}</p>
+                  ${prog.requirements ? `<p class="text-[11px] text-slate-500 pt-1">Requirements: ${escapeHtml(prog.requirements)}</p>` : ""}
+                </div>
+              `).join("")}
+            </div>
+          ` : ""}
+          ${sa.notices?.length ? `
+            <div class="space-y-2">
+              <h4 class="text-xs font-bold uppercase tracking-wider text-slate-500">Official School Notices</h4>
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                ${sa.notices.map((notice: any) => `
+                  <div class="rounded-xl border p-4 space-y-1 ${notice.urgent ? "border-amber-300 bg-amber-50/50" : "border-slate-200/80 bg-white"}">
+                    <div class="flex items-center justify-between gap-2">
+                      <h5 class="text-xs sm:text-sm font-bold text-slate-900">${escapeHtml(notice.title)}</h5>
+                      <span class="text-[11px] font-mono text-slate-500">${escapeHtml(notice.date)}</span>
+                    </div>
+                    <p class="text-xs text-slate-600 leading-relaxed">${escapeHtml(notice.body)}</p>
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+          ` : ""}
+        </div>
+      `);
+    }
+
+    if (enabledIds.has("retail_catalog") && categoryData.retailCatalog?.products?.length) {
+      blocks.push(`
+        <div id="module-catalog" class="space-y-6 text-left">
+          <div class="border-b border-slate-200/80 pb-3">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">Product Catalogue</span>
+            <h3 class="text-xl sm:text-2xl font-bold ${fontClass}" style="color: ${primaryColor}">Featured Products &amp; Availability</h3>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            ${categoryData.retailCatalog.products.map((prod: any) => `
+              <div class="rounded-xl border border-slate-200/80 bg-white overflow-hidden shadow-xs flex flex-col justify-between">
+                ${prod.imageUrl ? `<div class="h-44 w-full overflow-hidden bg-slate-100"><img src="${sanitizeUrl(prod.imageUrl)}" alt="${escapeHtml(prod.name)}" loading="lazy" class="w-full h-full object-cover" referrerpolicy="no-referrer" /></div>` : ""}
+                <div class="p-4 space-y-2 flex-1">
+                  <div class="flex items-start justify-between gap-2">
+                    <h4 class="text-sm font-bold text-slate-900">${escapeHtml(prod.name)}</h4>
+                    <span class="text-xs font-extrabold whitespace-nowrap" style="color: ${primaryColor}">${escapeHtml(prod.price)}</span>
+                  </div>
+                  <p class="text-[11px] font-medium text-slate-400 uppercase tracking-wide">${escapeHtml(prod.category)}${prod.sku ? ` &bull; SKU: ${escapeHtml(prod.sku)}` : ""}</p>
+                  <p class="text-xs text-slate-600 leading-relaxed">${escapeHtml(prod.description)}</p>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `);
+    }
+
+    if (enabledIds.has("construction_portfolio") && categoryData.constructionPortfolio?.projects?.length) {
+      blocks.push(`
+        <div id="module-projects" class="space-y-6 text-left">
+          <div class="border-b border-slate-200/80 pb-3">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">Project Portfolio</span>
+            <h3 class="text-xl sm:text-2xl font-bold ${fontClass}" style="color: ${primaryColor}">Completed Projects &amp; Site Highlights</h3>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            ${categoryData.constructionPortfolio.projects.map((proj: any) => `
+              <div class="rounded-xl border border-slate-200/80 bg-white overflow-hidden shadow-xs">
+                ${proj.imageUrl ? `<div class="h-44 w-full overflow-hidden bg-slate-100"><img src="${sanitizeUrl(proj.imageUrl)}" alt="${escapeHtml(proj.title)}" loading="lazy" class="w-full h-full object-cover" referrerpolicy="no-referrer" /></div>` : ""}
+                <div class="p-4 space-y-1.5">
+                  <h4 class="text-sm font-bold text-slate-900">${escapeHtml(proj.title)}</h4>
+                  <p class="text-[11px] font-medium text-slate-500">${escapeHtml(proj.location)}${proj.completionYear ? ` &bull; ${escapeHtml(proj.completionYear)}` : ""}</p>
+                  ${proj.clientSector ? `<p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">${escapeHtml(proj.clientSector)}</p>` : ""}
+                  <p class="text-xs text-slate-600 leading-relaxed pt-1">${escapeHtml(proj.scopeSummary)}</p>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `);
+    }
+
+    if (enabledIds.has("team_profiles") && categoryData.teamProfiles?.members?.length) {
+      blocks.push(`
+        <div id="module-team" class="space-y-6 text-left">
+          <div class="border-b border-slate-200/80 pb-3">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">Meet Our Specialists</span>
+            <h3 class="text-xl sm:text-2xl font-bold ${fontClass}" style="color: ${primaryColor}">Team &amp; Practitioner Profiles</h3>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            ${categoryData.teamProfiles.members.map((member: any) => `
+              <div class="rounded-xl border border-slate-200/80 bg-white p-4 space-y-2 shadow-xs">
+                <div>
+                  <h4 class="text-sm font-bold text-slate-900">${escapeHtml(member.name)}</h4>
+                  <p class="text-xs font-semibold" style="color: ${accentColor}">${escapeHtml(member.roleTitle)}</p>
+                </div>
+                ${member.qualifications ? `<p class="text-[11px] font-medium text-slate-500">${escapeHtml(member.qualifications)}</p>` : ""}
+                <p class="text-xs text-slate-600 leading-relaxed">${escapeHtml(member.bio)}</p>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `);
+    }
+
+    if (enabledIds.has("tourism_tours") && categoryData.tourismTours?.tours?.length) {
+      blocks.push(`
+        <div id="module-tours" class="space-y-6 text-left">
+          <div class="border-b border-slate-200/80 pb-3">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">Guided Experiences</span>
+            <h3 class="text-xl sm:text-2xl font-bold ${fontClass}" style="color: ${primaryColor}">Destinations, Tours &amp; Travel Experiences</h3>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            ${categoryData.tourismTours.tours.map((tour: any) => `
+              <div class="rounded-xl border border-slate-200/80 bg-white overflow-hidden shadow-xs">
+                ${tour.imageUrl ? `<div class="h-44 w-full overflow-hidden bg-slate-100"><img src="${sanitizeUrl(tour.imageUrl)}" alt="${escapeHtml(tour.title)}" loading="lazy" class="w-full h-full object-cover" referrerpolicy="no-referrer" /></div>` : ""}
+                <div class="p-4 space-y-1.5">
+                  <div class="flex items-start justify-between gap-2">
+                    <h4 class="text-sm font-bold text-slate-900">${escapeHtml(tour.title)}</h4>
+                    ${tour.priceNote ? `<span class="text-xs font-bold shrink-0" style="color: ${primaryColor}">${escapeHtml(tour.priceNote)}</span>` : ""}
+                  </div>
+                  <p class="text-[11px] font-medium text-slate-500">${escapeHtml(tour.destination)}${tour.duration ? ` &bull; ${escapeHtml(tour.duration)}` : ""}</p>
+                  <p class="text-xs text-slate-600 leading-relaxed">${escapeHtml(tour.highlights)}</p>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `);
+    }
+
+    for (const mod of enabledModules) {
+      if (mod.dataKey !== "customModules") continue;
+      const customData = categoryData.customModules?.[mod.id];
+      if (!customData || !customData.entries?.length) continue;
+      blocks.push(`
+        <div id="${escapeHtml(mod.sectionAnchor)}" class="space-y-6 text-left">
+          <div class="border-b border-slate-200/80 pb-3">
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-400 block">Specialty Highlight</span>
+            <h3 class="text-xl sm:text-2xl font-bold ${fontClass}" style="color: ${primaryColor}">${escapeHtml(customData.moduleLabel)}</h3>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            ${customData.entries.map((entry: any) => `
+              <div class="rounded-xl border border-slate-200/80 bg-white p-4 space-y-1.5 shadow-xs">
+                <div class="flex items-start justify-between gap-2">
+                  <h4 class="text-sm font-bold text-slate-900">${escapeHtml(entry.title)}</h4>
+                  ${entry.priceOrMeta ? `<span class="text-xs font-bold" style="color: ${primaryColor}">${escapeHtml(entry.priceOrMeta)}</span>` : ""}
+                </div>
+                ${entry.subtitle ? `<p class="text-[11px] font-medium text-slate-500">${escapeHtml(entry.subtitle)}</p>` : ""}
+                <p class="text-xs text-slate-600 leading-relaxed">${escapeHtml(entry.description)}</p>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `);
+    }
+
+    if (enabledIds.has("operating_hours") && categoryData.operatingHours?.schedule?.length && blocks.length > 0) {
+      blocks.push(`
+        <div id="module-hours" class="rounded-2xl border border-slate-200/80 bg-white p-5 space-y-3 text-left">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h4 class="text-sm font-bold text-slate-900">Operating &amp; Opening Hours</h4>
+            ${categoryData.operatingHours.timezoneNote ? `<span class="text-[11px] font-medium text-slate-500">${escapeHtml(categoryData.operatingHours.timezoneNote)}</span>` : ""}
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+            ${categoryData.operatingHours.schedule.map((row: any) => `
+              <div class="rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2 text-xs">
+                <p class="font-bold text-slate-800">${escapeHtml(String(row.day || "").slice(0, 3))}</p>
+                <p class="text-[11px] text-slate-600 font-mono">${row.closed ? "Closed" : `${escapeHtml(row.openTime)}&ndash;${escapeHtml(row.closeTime)}`}</p>
+              </div>
+            `).join("")}
+          </div>
+          ${categoryData.operatingHours.emergencyContactNote ? `<p class="text-xs text-slate-500 pt-1">${escapeHtml(categoryData.operatingHours.emergencyContactNote)}</p>` : ""}
+        </div>
+      `);
+    }
+
+    if (blocks.length === 0) return "";
+    return `
+      <section id="category-modules" class="py-12 sm:py-16 px-4 sm:px-6 lg:px-8 bg-slate-50/50 border-t border-slate-200/60 w-full">
+        <div class="max-w-5xl mx-auto space-y-12">${blocks.join("\n")}</div>
+      </section>
+    `;
+  };
+
   // Section Renders Mapping
   const sectionRenders: Record<string, () => string> = {
     hero: renderHero,
@@ -538,8 +820,21 @@ export function generateStaticHtml(rawSite: any): string {
   };
 
   const renderedSectionsHtml = sectionsOrder
-    .map((secId) => sectionRenders[secId] ? sectionRenders[secId]() : "")
+    .map((secId) => {
+      if (secId === "contact") {
+        return `${renderCategoryModules()}\n${renderContact()}`;
+      }
+      return sectionRenders[secId] ? sectionRenders[secId]() : "";
+    })
     .join("\n");
+
+  const announcementBannerHtml =
+    announcement?.active && announcement?.message
+      ? `<div class="px-4 py-2 text-center text-xs font-semibold text-white" style="background-color: ${primaryColor}">
+          ${announcement.title ? `<span class="font-bold mr-1.5">${escapeHtml(announcement.title)}:</span>` : ""}
+          <span>${escapeHtml(announcement.message)}</span>
+        </div>`
+      : "";
 
   return `<!DOCTYPE html>
 <html lang="en" class="scroll-smooth">
@@ -615,11 +910,11 @@ export function generateStaticHtml(rawSite: any): string {
       <!-- Desktop Nav (Hidden when screen width < 768px) -->
       <nav class="site-desktop-nav hidden md:flex items-center gap-5 lg:gap-7 text-xs font-semibold text-slate-600 shrink-0" aria-label="Main Navigation">
         <a href="#hero" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Home</a>
-        ${sectionsOrder.includes("about") ? `<a href="#about" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">About</a>` : ""}
-        ${sectionsOrder.includes("services") ? `<a href="#services" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Services</a>` : ""}
-        ${sectionsOrder.includes("gallery") ? `<a href="#gallery" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Gallery</a>` : ""}
-        ${sectionsOrder.includes("blog") ? `<a href="#blog" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Blog</a>` : ""}
-        ${sectionsOrder.includes("contact") ? `<a href="#contact" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Contact</a>` : ""}
+        ${sectionsOrder.includes("about") && isNavPageVisible("about") ? `<a href="#about" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">About</a>` : ""}
+        ${sectionsOrder.includes("services") && isNavPageVisible("services") ? `<a href="#services" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Services</a>` : ""}
+        ${sectionsOrder.includes("gallery") && isNavPageVisible("gallery") ? `<a href="#gallery" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Gallery</a>` : ""}
+        ${sectionsOrder.includes("blog") && isNavPageVisible("blog") ? `<a href="#blog" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Blog</a>` : ""}
+        ${sectionsOrder.includes("contact") && isNavPageVisible("contact") ? `<a href="#contact" class="hover:text-slate-900 transition-colors cursor-pointer whitespace-nowrap">Contact</a>` : ""}
       </nav>
 
       <!-- Actions & Mobile Hamburger Button -->
@@ -647,15 +942,17 @@ export function generateStaticHtml(rawSite: any): string {
     <!-- Mobile Vertical Dropdown Menu (revealed when hamburger open/close toggle state is open) -->
     <div id="mobile-menu-drawer" class="hidden md:hidden mt-3 pt-3 border-t border-slate-100 flex flex-col space-y-1 max-h-[min(70vh,460px)] overflow-y-auto overscroll-contain pr-1.5 pb-3">
       <a href="#hero" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Home</a>
-      ${sectionsOrder.includes("about") ? `<a href="#about" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">About</a>` : ""}
-      ${sectionsOrder.includes("services") ? `<a href="#services" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Services</a>` : ""}
-      ${sectionsOrder.includes("gallery") ? `<a href="#gallery" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Gallery</a>` : ""}
-      ${sectionsOrder.includes("blog") ? `<a href="#blog" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Blog</a>` : ""}
-      ${sectionsOrder.includes("contact") ? `<a href="#contact" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Contact</a>` : ""}
+      ${sectionsOrder.includes("about") && isNavPageVisible("about") ? `<a href="#about" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">About</a>` : ""}
+      ${sectionsOrder.includes("services") && isNavPageVisible("services") ? `<a href="#services" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Services</a>` : ""}
+      ${sectionsOrder.includes("gallery") && isNavPageVisible("gallery") ? `<a href="#gallery" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Gallery</a>` : ""}
+      ${sectionsOrder.includes("blog") && isNavPageVisible("blog") ? `<a href="#blog" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Blog</a>` : ""}
+      ${sectionsOrder.includes("contact") && isNavPageVisible("contact") ? `<a href="#contact" class="mobile-nav-link flex items-center px-3.5 py-2.5 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors">Contact</a>` : ""}
       ${site.privacyPolicy ? `<a href="#privacy" onclick="document.getElementById('privacy').classList.remove('hidden')" class="mobile-nav-link flex items-center px-3.5 py-2 rounded-xl text-[11px] font-semibold text-slate-500 hover:bg-slate-100 transition-colors">Privacy Policy</a>` : ""}
       ${site.termsOfService ? `<a href="#terms" onclick="document.getElementById('terms').classList.remove('hidden')" class="mobile-nav-link flex items-center px-3.5 py-2 rounded-xl text-[11px] font-semibold text-slate-500 hover:bg-slate-100 transition-colors">Terms of Service</a>` : ""}
     </div>
   </header>
+
+  ${announcementBannerHtml}
 
   <!-- Main Body Content -->
   <main class="flex-1">

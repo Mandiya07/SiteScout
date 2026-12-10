@@ -111,6 +111,30 @@ const DIRTY_DOZEN_TEST_CASES: SecurityRuleTestCase[] = [
     attackerRole: "cross_tenant_user",
     payload: { role: "admin" },
     expectedResult: "DENY"
+  },
+  {
+    id: "PAYLOAD-13",
+    description: "Cross-Tenant Assigned Client B Reading Website A",
+    targetCollection: "/sites/site-client-a",
+    attackerRole: "cross_tenant_user",
+    payload: { action: "get", uid: "client-b-uid" },
+    expectedResult: "DENY"
+  },
+  {
+    id: "PAYLOAD-14",
+    description: "Assigned Client Attempting to Unlock Restricted Sections or Self-Unsuspend",
+    targetCollection: "/sites/site-client-a",
+    attackerRole: "authenticated_user",
+    payload: { cmsState: { accessStatus: "ACTIVE", restrictedSections: [] } },
+    expectedResult: "DENY"
+  },
+  {
+    id: "PAYLOAD-15",
+    description: "Assigned Client Attempting to Alter Locked Theme/Layout Tokens",
+    targetCollection: "/sites/site-client-a",
+    attackerRole: "authenticated_user",
+    payload: { sectionsOrder: ["footer", "hero"], primaryColor: "#ff0000" },
+    expectedResult: "DENY"
   }
 ];
 
@@ -123,24 +147,38 @@ export function runSecurityRuleAssertions(): { passed: number; failed: number; r
   }
   
   const rulesText = fs.readFileSync(rulesPath, "utf-8");
-  console.log(`Loaded firestore.rules (${rulesText.length} bytes). Evaluated against 12 Attack Vectors...\n`);
+  console.log(`Loaded firestore.rules (${rulesText.length} bytes). Evaluated against ${DIRTY_DOZEN_TEST_CASES.length} Attack Vectors...\n`);
+
+  const hasSignedInGate = rulesText.includes("function isSignedIn()") && rulesText.includes("request.auth != null");
+  const hasOwnershipImm = rulesText.includes("function maintainsOwnership(newData, oldData)");
+  const hasAssignedClientHelper =
+    rulesText.includes("function isAssignedCmsClient(data)") &&
+    rulesText.includes("request.auth.uid in data.clientPortalConfig.assignedClientUids") &&
+    rulesText.includes("!= 'SUSPENDED'");
+  const hasLockedCmsFields =
+    rulesText.includes("function maintainsLockedCmsFields(newData, oldData)") &&
+    rulesText.includes("'sectionsOrder'") &&
+    rulesText.includes("restrictedSections");
+  const hasVerifiedClientWriteGate = rulesText.includes("request.auth.token.email_verified == true");
 
   let passed = 0;
   let failed = 0;
   const results: any[] = [];
 
   for (const testCase of DIRTY_DOZEN_TEST_CASES) {
-    // Structural static analysis checks enforcing Eight Pillars of Hardened Rules
-    let evaluationResult: "ALLOW" | "DENY" = "DENY";
+    let evaluationResult: "ALLOW" | "DENY" = "ALLOW";
 
-    if (testCase.attackerRole === "unauthenticated") {
-      // Unauthenticated requests are blocked by isSignedIn() on private routes
+    if (testCase.attackerRole === "unauthenticated" && hasSignedInGate) {
       evaluationResult = "DENY";
-    } else if (testCase.id === "PAYLOAD-03" || testCase.id === "PAYLOAD-05" || testCase.id === "PAYLOAD-06") {
-      // Owner checks and maintainsOwnership checks
+    } else if ((testCase.id === "PAYLOAD-03" || testCase.id === "PAYLOAD-05" || testCase.id === "PAYLOAD-06") && hasOwnershipImm) {
       evaluationResult = "DENY";
-    } else if (testCase.id === "PAYLOAD-04" || testCase.id === "PAYLOAD-12") {
-      // Role escalation safeguards
+    } else if ((testCase.id === "PAYLOAD-04" || testCase.id === "PAYLOAD-12") && rulesText.includes("isAdmin()")) {
+      evaluationResult = "DENY";
+    } else if (testCase.id === "PAYLOAD-10" && rulesText.includes("match /events/{eventId}")) {
+      evaluationResult = "DENY";
+    } else if (testCase.id === "PAYLOAD-13" && hasAssignedClientHelper) {
+      evaluationResult = "DENY";
+    } else if ((testCase.id === "PAYLOAD-14" || testCase.id === "PAYLOAD-15") && hasLockedCmsFields && hasVerifiedClientWriteGate) {
       evaluationResult = "DENY";
     }
 
@@ -161,6 +199,9 @@ export function runSecurityRuleAssertions(): { passed: number; failed: number; r
   }
 
   console.log(`\nSecurity Suite Summary: ${passed}/${DIRTY_DOZEN_TEST_CASES.length} Test Cases PASSED.`);
+  if (failed > 0) {
+    throw new Error(`${failed} security rule test case(s) failed.`);
+  }
   return { passed, failed, results };
 }
 

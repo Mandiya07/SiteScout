@@ -180,13 +180,19 @@ export default function WebsiteNavbar({
     setMobileMenuOpen(false);
   };
 
+  const cmsPagesMap = new Map((site.cmsState?.pages || []).map((p) => [p.id, p]));
+  const isPageVisible = (id: string) => {
+    const entry = cmsPagesMap.get(id);
+    return entry ? entry.visible !== false : true;
+  };
+
   const navMenuItems: Array<{ id: WebsitePageId; label: string; condition: boolean }> = [
     { id: "home", label: "Home", condition: true },
-    { id: "about", label: "About", condition: sectionsOrder.includes("about") },
-    { id: "services", label: "Services", condition: sectionsOrder.includes("services") },
-    { id: "gallery", label: "Gallery", condition: sectionsOrder.includes("gallery") },
+    { id: "about", label: "About", condition: sectionsOrder.includes("about") && isPageVisible("about") },
+    { id: "services", label: "Services", condition: sectionsOrder.includes("services") && isPageVisible("services") },
+    { id: "gallery", label: "Gallery", condition: sectionsOrder.includes("gallery") && isPageVisible("gallery") },
     { id: "blog", label: "Blog", condition: sectionsOrder.includes("blog") },
-    { id: "contact", label: "Contact", condition: sectionsOrder.includes("contact") },
+    { id: "contact", label: "Contact", condition: sectionsOrder.includes("contact") && isPageVisible("contact") },
   ];
 
   const visibleMenuItems = navMenuItems.filter(item => item.condition);

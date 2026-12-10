@@ -1,8 +1,8 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User, signOut } from 'firebase/auth';
-import { auth, onAuthStateChanged, db, getDoc, doc, setDoc, serverTimestamp, handleFirestoreError, OperationType } from './firebase';
+import { auth, onAuthStateChanged, db, getDoc, getDocFromCache, doc, setDoc, serverTimestamp, handleFirestoreError, OperationType } from './firebase';
 import { UserSession } from '../types';
-import { flushPendingSyncQueue, scrubGlobalUnscopedKeys, setActiveSessionUid } from './persistenceSync';
+import { flushPendingSyncQueue, isOfflineError, scrubGlobalUnscopedKeys, setActiveSessionUid } from './persistenceSync';
 
 interface AuthContextType {
   user: UserSession | null;
@@ -23,7 +23,7 @@ const AuthContext = createContext<AuthContextType>({
 export const useAuth = () => useContext(AuthContext);
 
 const ALLOW_LOCAL_DEV_PREVIEW =
-  import.meta.env.DEV && import.meta.env.VITE_ENABLE_DEV_PREVIEW_AUTH === 'true';
+  Boolean(import.meta.env?.DEV && import.meta.env?.VITE_ENABLE_DEV_PREVIEW_AUTH === 'true');
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserSession | null>(null);
@@ -63,12 +63,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     // Scrub any legacy unscoped caches immediately on startup
     scrubGlobalUnscopedKeys();
 
+    let cleanupOnlineRetry: (() => void) | null = null;
+    let isMounted = true;
+
+    const clearOnlineRetry = () => {
+      if (cleanupOnlineRetry) {
+        cleanupOnlineRetry();
+        cleanupOnlineRetry = null;
+      }
+    };
+
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser: User | null) => {
+      clearOnlineRetry();
+
       if (firebaseUser) {
         // Switch active persistence session UID immediately (clears prior user caches & advances generation)
         setActiveSessionUid(firebaseUser.uid);
 
         let role: 'Admin' | 'User' = 'User';
+        let claimRoleResolved = false;
+
         try {
           // Check verified Firebase custom claims first
           const tokenResult = await firebaseUser.getIdTokenResult();
@@ -83,61 +97,133 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
           if (hasAdminClaim) {
             role = 'Admin';
+            claimRoleResolved = true;
           }
+        } catch (claimErr) {
+          console.warn('[Auth] Could not inspect ID token claims cleanly:', claimErr);
+        }
 
-          const userDocRef = doc(db, 'users', firebaseUser.uid);
-          const userDoc = await getDoc(userDocRef);
+        const userDocRef = doc(db, 'users', firebaseUser.uid);
 
-          if (userDoc.exists()) {
-            const dataRole = String(userDoc.data().role || '').toUpperCase();
-            if (dataRole === 'ADMIN' || dataRole === 'SUPER_ADMIN') {
-              role = 'Admin';
+        // Attempt immediate local cache read so offline/slow connections never stall login
+        if (!claimRoleResolved) {
+          try {
+            const cachedDoc = await getDocFromCache(userDocRef);
+            if (cachedDoc.exists()) {
+              const cachedRole = String(cachedDoc.data().role || '').toUpperCase();
+              if (cachedRole === 'ADMIN' || cachedRole === 'SUPER_ADMIN') {
+                role = 'Admin';
+              }
             }
-          } else {
-            // Ensure default user document exists (never self-grant admin)
-            try {
-              await setDoc(userDocRef, {
-                email: firebaseUser.email || '',
-                displayName: firebaseUser.displayName || 'User',
-                role: 'user',
-                createdAt: serverTimestamp()
-              }, { merge: true });
-            } catch (createErr) {
-              handleFirestoreError(createErr, OperationType.CREATE, `users/${firebaseUser.uid}`);
-            }
+          } catch {
+            // Cache miss on cold start is normal
           }
+        }
 
-          const newSession: UserSession = {
-            uid: firebaseUser.uid,
-            email: firebaseUser.email || '',
-            name: firebaseUser.displayName || 'User',
-            role,
-            subscription: 'Pro Plan',
-            isVerified: firebaseUser.emailVerified
-          };
-          setUser(newSession);
-          // Best-effort sync replay of any queued offline writes owned by this UID
-          flushPendingSyncQueue(firebaseUser.uid).catch(() => {});
-        } catch (error) {
-          handleFirestoreError(error, OperationType.GET, `users/${firebaseUser.uid}`);
-          const fallbackSession: UserSession = {
-            uid: firebaseUser.uid,
-            email: firebaseUser.email || '',
-            name: firebaseUser.displayName || 'User',
-            role,
-            subscription: 'Pro Plan',
-            isVerified: firebaseUser.emailVerified
-          };
-          setUser(fallbackSession);
+        const buildSession = (resolvedRole: 'Admin' | 'User'): UserSession => ({
+          uid: firebaseUser.uid,
+          email: firebaseUser.email || '',
+          name: firebaseUser.displayName || 'User',
+          role: resolvedRole,
+          subscription: 'Pro Plan',
+          isVerified: firebaseUser.emailVerified
+        });
+
+        const syncUserProfile = async (): Promise<'synced' | 'offline' | 'error'> => {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            return 'offline';
+          }
+          try {
+            const userDoc = await getDoc(userDocRef);
+            let syncedRole = role;
+
+            if (userDoc.exists()) {
+              const dataRole = String(userDoc.data().role || '').toUpperCase();
+              if (dataRole === 'ADMIN' || dataRole === 'SUPER_ADMIN') {
+                syncedRole = 'Admin';
+              }
+            } else {
+              // Ensure default user document exists (never self-grant admin)
+              try {
+                await setDoc(userDocRef, {
+                  email: firebaseUser.email || '',
+                  displayName: firebaseUser.displayName || 'User',
+                  role: 'user',
+                  createdAt: serverTimestamp()
+                }, { merge: true });
+              } catch (createErr) {
+                if (isOfflineError(createErr)) {
+                  console.warn('[Auth] Firestore offline while creating initial user profile; will retry when online.');
+                  return 'offline';
+                }
+                handleFirestoreError(createErr, OperationType.CREATE, `users/${firebaseUser.uid}`);
+                return 'error';
+              }
+            }
+
+            if (isMounted && auth.currentUser?.uid === firebaseUser.uid) {
+              setUser(buildSession(syncedRole));
+            }
+            return 'synced';
+          } catch (error) {
+            if (isOfflineError(error)) {
+              console.warn('[Auth] Firestore unreachable while reading user profile; using local/cached session until reconnected.');
+              return 'offline';
+            }
+            handleFirestoreError(error, OperationType.GET, `users/${firebaseUser.uid}`);
+            return 'error';
+          }
+        };
+
+        // Race Firestore profile sync against a 2.5s startup window so offline/slow networks don't stall the UI for 10s
+        const syncPromise = syncUserProfile();
+        const raceOutcome = await Promise.race([
+          syncPromise,
+          new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 2500))
+        ]);
+
+        if (!isMounted || auth.currentUser?.uid !== firebaseUser.uid) {
+          return;
+        }
+
+        if (raceOutcome !== 'synced') {
+          setUser(buildSession(role));
+        }
+
+        // Best-effort sync replay of any queued offline writes owned by this UID
+        flushPendingSyncQueue(firebaseUser.uid).catch(() => {});
+
+        // If profile sync timed out or was offline, continue syncing in background and retry on 'online'
+        if (raceOutcome === 'timeout' || raceOutcome === 'offline') {
+          syncPromise.then((outcome) => {
+            if (outcome === 'offline' && isMounted && typeof window !== 'undefined') {
+              const handleOnline = () => {
+                window.removeEventListener('online', handleOnline);
+                cleanupOnlineRetry = null;
+                if (isMounted && auth.currentUser?.uid === firebaseUser.uid) {
+                  syncUserProfile().catch(() => {});
+                  flushPendingSyncQueue(firebaseUser.uid).catch(() => {});
+                }
+              };
+              window.addEventListener('online', handleOnline, { once: true });
+              cleanupOnlineRetry = () => window.removeEventListener('online', handleOnline);
+            }
+          }).catch(() => {});
         }
       } else {
         setActiveSessionUid(null);
         setUser(null);
       }
-      setLoading(false);
+      if (isMounted) {
+        setLoading(false);
+      }
     });
 
-    return () => unsubscribe();
+    return () => {
+      isMounted = false;
+      clearOnlineRetry();
+      unsubscribe();
+    };
   }, []);
 
   return (

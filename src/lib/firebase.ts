@@ -1,19 +1,54 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, onAuthStateChanged, updateProfile } from "firebase/auth";
-import { initializeFirestore, getFirestore, setLogLevel, doc, setDoc, getDoc, serverTimestamp } from "firebase/firestore";
+import {
+  initializeFirestore,
+  getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  setLogLevel,
+  doc,
+  setDoc,
+  getDoc,
+  getDocFromCache,
+  getDocFromServer,
+  serverTimestamp
+} from "firebase/firestore";
 import firebaseConfig from '../../firebase-applet-config.json';
 
 setLogLevel("error");
 const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 export const auth = getAuth(app);
+
 let firestoreDb: ReturnType<typeof getFirestore>;
-try {
-  firestoreDb = initializeFirestore(app, {
-    experimentalForceLongPolling: true,
-  }, firebaseConfig.firestoreDatabaseId);
-} catch {
+if (typeof window !== "undefined") {
+  try {
+    firestoreDb = initializeFirestore(
+      app,
+      {
+        experimentalAutoDetectLongPolling: true,
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    try {
+      firestoreDb = initializeFirestore(
+        app,
+        {
+          experimentalAutoDetectLongPolling: true,
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      firestoreDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
+  }
+} else {
   firestoreDb = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 }
+
 export const db = firestoreDb;
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -108,6 +143,27 @@ export async function authedFetch(url: string, options: RequestInit = {}, retrie
   return fetch(url, { ...options, headers });
 }
 
+export async function testConnection(): Promise<boolean> {
+  if (typeof window === "undefined") return true;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+  try {
+    await getDocFromServer(doc(db, "test", "connection"));
+    return true;
+  } catch (error) {
+    const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (message.includes("the client is offline") || message.includes("unavailable")) {
+      console.warn("Firestore connection check: client is currently offline or backend temporarily unreachable.");
+      return false;
+    }
+    // Permission-denied on the probe doc confirms Cloud Firestore backend connectivity
+    return true;
+  }
+}
+
+if (typeof window !== "undefined") {
+  void testConnection();
+}
+
 export { signInWithPopup, signInWithRedirect, getRedirectResult, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut, onAuthStateChanged, updateProfile };
-export { doc, setDoc, getDoc, serverTimestamp };
+export { doc, setDoc, getDoc, getDocFromCache, getDocFromServer, serverTimestamp };
 

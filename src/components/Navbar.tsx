@@ -37,6 +37,7 @@ export default function Navbar({
     { id: "review_queue", label: "Review Queue" },
     { id: "websites", label: "Websites" },
     { id: "proposals", label: "Proposals" },
+    { id: "packages", label: "Packages" },
     { id: "crm", label: "CRM Sync" }
   ];
 

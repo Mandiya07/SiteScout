@@ -22,6 +22,8 @@ import {
   addTicketMessage, 
   sanitizeTicketForCustomer 
 } from "../lib/customerSupport";
+import ClientCmsAdminPanel from "./ClientCmsAdminPanel";
+import OwnerCmsManager from "./OwnerCmsManager";
 
 interface ClientPortalProps {
   site: GeneratedSite;
@@ -118,11 +120,19 @@ export default function ClientPortal({ site, onBackToApp, onSave, business }: Cl
     });
   }, [authUser, site]);
 
-  const [activeTab, setActiveTab] = useState<"onboarding" | "proposal" | "assets" | "revisions" | "messages" | "invoices" | "support" | "account">("onboarding");
+  const [activeTab, setActiveTab] = useState<"client_admin" | "onboarding" | "proposal" | "assets" | "revisions" | "messages" | "invoices" | "support" | "account">("client_admin");
+  const [showOwnerCmsConfig, setShowOwnerCmsConfig] = useState(false);
   const [newComment, setNewComment] = useState("");
   const [newSection, setNewSection] = useState("Hero Section");
   const [logoUploaded, setLogoUploaded] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(false);
+
+  const isOwnerOrAdminSession = Boolean(
+    authUser &&
+      (authUser.role === "Admin" ||
+        site.userId === authUser.uid ||
+        site.ownerId === authUser.uid)
+  );
 
   // Micro-Phase 16A: Customer Support & Requests Portal State
   const [supportSubject, setSupportSubject] = useState("");
@@ -174,24 +184,25 @@ export default function ClientPortal({ site, onBackToApp, onSave, business }: Cl
           >
             ← Exit Client Mode (Back to Agency Dashboard)
           </button>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
             <h2 className="text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
-              White-Labeled Client Workspace
+              Client Admin Panel &amp; Portal
             </h2>
-            <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold text-blue-800 dark:bg-blue-900/30 dark:text-blue-300">
-              {site.businessName}
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              {site.businessName} · Standard Included Feature
             </span>
           </div>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-            This collaborative portal lets clients securely review layout drafts, upload branding content, and align launch requirements.
+            Self-service website administration with controlled editing, reversible version history, and strict ownership separation.
           </p>
         </div>
 
         {/* Access controls tab toggle */}
-        <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-slate-150 p-1 dark:bg-slate-900/60 shrink-0">
+        <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-900/60 shrink-0">
           {[
+            { id: "client_admin", label: "Client Admin Panel" },
             { id: "onboarding", label: "Launch Roadmap" },
-            { id: "proposal", label: "Proposal & SLA Contract" },
+            { id: "proposal", label: "Proposal & SLA" },
             { id: "assets", label: "Brand Assets" },
             { id: "revisions", label: "Revision Logs" },
             { id: "messages", label: "Messages" },
@@ -202,7 +213,7 @@ export default function ClientPortal({ site, onBackToApp, onSave, business }: Cl
             <button
               key={tab.id}
               onClick={() => setActiveTab(tab.id as any)}
-              className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === tab.id
                   ? "bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-white"
                   : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
@@ -215,7 +226,38 @@ export default function ClientPortal({ site, onBackToApp, onSave, business }: Cl
       </div>
 
       {/* Conditional Layout Structure based on Tab selection */}
-      {activeTab === "proposal" ? (
+      {activeTab === "client_admin" ? (
+        <div className="w-full space-y-5">
+          {isOwnerOrAdminSession && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/50 dark:bg-indigo-950/20 px-4 py-2.5 text-xs">
+              <span className="text-indigo-900 dark:text-indigo-200 font-medium">
+                Owner View: Configure modules, locked sections, or client access permissions for this website.
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowOwnerCmsConfig((v) => !v)}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer"
+              >
+                {showOwnerCmsConfig ? "Hide Owner CMS Controls" : "Owner CMS Controls"}
+              </button>
+            </div>
+          )}
+
+          {isOwnerOrAdminSession && showOwnerCmsConfig && (
+            <OwnerCmsManager
+              sites={[site]}
+              initialSiteId={site.id}
+              onUpdateSite={onSave}
+            />
+          )}
+
+          <ClientCmsAdminPanel
+            site={site}
+            onSave={onSave}
+            isOwnerAssistMode={isOwnerOrAdminSession}
+          />
+        </div>
+      ) : activeTab === "proposal" ? (
         /* Full width block for high-fidelity proposal preview, printing & digital sign-off */
         <div className="w-full">
           <ProposalGenerator 

@@ -73,7 +73,28 @@ export function maskToken(token?: string): string {
  * internal sales status, and proprietary scoring details before publishing
  * or presenting a website prototype to public clients.
  */
-export function sanitizePublicPreview(site: GeneratedSite): Record<string, any> {
+export function sanitizePublicPreview(rawSite: GeneratedSite): Record<string, any> {
+  const pub = rawSite?.cmsState?.publishedSnapshot;
+  const site: GeneratedSite = pub
+    ? {
+        ...rawSite,
+        businessName: pub.businessName || rawSite.businessName,
+        phone: pub.phone ?? rawSite.phone,
+        address: pub.address ?? rawSite.address,
+        whatsappMessage: pub.whatsappMessage ?? rawSite.whatsappMessage,
+        hero: pub.hero ? { ...rawSite.hero, ...pub.hero } : rawSite.hero,
+        about: pub.about ? { ...rawSite.about, ...pub.about } : rawSite.about,
+        services: Array.isArray(pub.services) ? pub.services : rawSite.services,
+        gallery: Array.isArray(pub.gallery) ? pub.gallery : rawSite.gallery,
+        contactPage: pub.contactPage ? { ...rawSite.contactPage, ...pub.contactPage } : rawSite.contactPage,
+        seo: pub.seo ? { ...rawSite.seo, ...pub.seo } : rawSite.seo,
+        announcement: pub.announcement
+      }
+    : rawSite;
+
+  const publicCategoryData = pub?.categoryData || rawSite?.cmsState?.categoryData || null;
+  const publicPages = pub?.pages || rawSite?.cmsState?.pages || null;
+
   return {
     id: site.id,
     previewToken: site.previewToken || site.id,
@@ -154,7 +175,19 @@ export function sanitizePublicPreview(site: GeneratedSite): Record<string, any> 
     logoUrl: site.logoUrl || "",
     logoType: site.logoType || "text",
     logoIcon: site.logoIcon || "",
-    sectionsOrder: site.sectionsOrder || []
+    sectionsOrder: site.sectionsOrder || [],
+    announcement: site.announcement?.active ? {
+      title: site.announcement.title || "",
+      message: site.announcement.message || "",
+      active: true
+    } : null,
+    cmsPublicData: (publicCategoryData || publicPages) ? {
+      assignedCategory: rawSite?.cmsState?.assignedCategory || site.category || "",
+      enabledModules: rawSite?.cmsState?.enabledModules || [],
+      disabledModules: rawSite?.cmsState?.disabledModules || [],
+      pages: publicPages || [],
+      categoryData: publicCategoryData || {}
+    } : null
     // CRITICAL SECURITY BOUNDARY:
     // userId, ownerId, clientApproved, clientApprovedBy, clientApprovedAt, clientFeedback,
     // previewViews, previewLastViewedAt, previewHistory, truthProfile, presence, deficits,

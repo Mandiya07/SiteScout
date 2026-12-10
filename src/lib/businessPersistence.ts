@@ -281,7 +281,9 @@ export async function addDeletedLeadTombstone(
       });
       await setDoc(doc(db, "users", bucketUid, "deletedLeads", tombstone.tombstoneId), payload, { merge: true });
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `users/${bucketUid}/deletedLeads/${tombstone.tombstoneId}`);
+      if (!isOfflineError(err)) {
+        handleFirestoreError(err, OperationType.WRITE, `users/${bucketUid}/deletedLeads/${tombstone.tombstoneId}`);
+      }
     }
   }
 }
@@ -505,7 +507,9 @@ export async function deleteSiteRecord(
       persistedToFirestore = true;
     } catch (err: any) {
       remoteError = err?.message || "Firestore deletion failed";
-      handleFirestoreError(err, OperationType.DELETE, `sites/${siteId}`);
+      if (!isOfflineError(err)) {
+        handleFirestoreError(err, OperationType.DELETE, `sites/${siteId}`);
+      }
       enqueuePendingSync({
         entityType: "site",
         entityId: siteId,
@@ -1382,7 +1386,9 @@ export async function deleteBusinessRecord(
         persistedToFirestore = true;
       } catch (err: any) {
         firestoreError = err?.message || "Firestore deletion failed";
-        handleFirestoreError(err, OperationType.DELETE, `businesses/${idToDelete}`);
+        if (!isOfflineError(err)) {
+          handleFirestoreError(err, OperationType.DELETE, `businesses/${idToDelete}`);
+        }
         enqueuePendingSync({
           entityType: "business",
           entityId: idToDelete,

@@ -16,6 +16,7 @@ import WebsiteEditor from "./components/WebsiteEditor";
 import ShareablePreview from "./components/ShareablePreview";
 import SalesAssistant from "./components/SalesAssistant";
 import ProposalGenerator from "./components/ProposalGenerator";
+import PackagesAndHostingHub from "./components/PackagesAndHostingHub";
 import ClientPortal from "./components/ClientPortal";
 import AdminPanel from "./components/AdminPanel";
 import TemplateLibrary from "./components/TemplateLibrary";
@@ -49,6 +50,7 @@ import {
 import {
   getActiveSessionUid,
   getSessionGeneration,
+  isOfflineError,
   isSessionCurrent,
   readScopedStorageJSON,
   removeScopedStorageKey,
@@ -568,24 +570,61 @@ export default function App() {
       })();
     }
 
-    // Load UID-scoped & Firestore-confirmed sites
+    // Load UID-scoped & Firestore-confirmed sites (including assigned Client CMS websites)
     const loadSitesForSession = async () => {
       try {
         await fetchDeletedSiteIds(uid);
         if (!isSessionCurrent(uid, opGen)) return;
         const sitesList = await loadUserWebsiteProjects(uid);
+
+        let cmsSites: GeneratedSite[] = [];
+        try {
+          const cmsRes = await authedFetch("/api/cms/sites", {}, 0);
+          if (cmsRes.ok) {
+            const cmsJson = await cmsRes.json().catch(() => null);
+            if (Array.isArray(cmsJson?.sites)) {
+              cmsSites = cmsJson.sites;
+            }
+          }
+        } catch {
+          // Graceful fallback when API server is unavailable
+        }
+
         if (!isSessionCurrent(uid, opGen)) return;
-        setUserSites(sitesList);
-        if (sitesList.length > 0) {
-          setGeneratedSite(prev => prev || sitesList[0]);
+
+        const mergedById = new Map<string, GeneratedSite>();
+        for (const s of sitesList) {
+          if (s?.id) mergedById.set(s.id, s);
+        }
+        for (const cs of cmsSites) {
+          if (!cs?.id) continue;
+          const existing = mergedById.get(cs.id);
+          const csTime = Date.parse(cs.cmsState?.draftSnapshot?.updatedAt || cs.updatedAt || "0") || 0;
+          const exTime = existing ? Date.parse(existing.cmsState?.draftSnapshot?.updatedAt || existing.updatedAt || "0") || 0 : -1;
+          if (!existing || csTime >= exTime) {
+            mergedById.set(cs.id, cs);
+          }
+        }
+
+        const mergedSites = Array.from(mergedById.values()).sort(
+          (a, b) => Date.parse(b.updatedAt || b.createdAt || "0") - Date.parse(a.updatedAt || a.createdAt || "0")
+        );
+
+        setUserSites(mergedSites);
+        if (mergedSites.length > 0) {
+          setGeneratedSite(prev => prev || mergedSites[0]);
         }
         setFirestorePermissionNotice(false);
       } catch (e: any) {
         if (!isSessionCurrent(uid, opGen)) return;
-        handleFirestoreError(e, OperationType.GET, "sites");
-        console.error("Error fetching user sites:", e);
-        if (e?.message?.includes("Missing or insufficient permissions") || e?.code === "permission-denied") {
-          setFirestorePermissionNotice(true);
+        if (isOfflineError(e)) {
+          console.warn("[Sites] Firestore offline while loading user sites; using cached local projects.");
+        } else {
+          handleFirestoreError(e, OperationType.GET, "sites");
+          console.error("Error fetching user sites:", e);
+          if (e?.message?.includes("Missing or insufficient permissions") || e?.code === "permission-denied") {
+            setFirestorePermissionNotice(true);
+          }
         }
       }
     };
@@ -2022,9 +2061,15 @@ export default function App() {
     const startUid = session?.uid || null;
     const startGen = getSessionGeneration();
     const baseSite = generatedSite && generatedSite.id === rawUpdatedSite.id ? generatedSite : null;
-    const versionedSite = baseSite
-      ? applyWebsiteUpdate(baseSite, rawUpdatedSite, session?.email || "USER")
-      : rawUpdatedSite;
+    const isCmsAlreadyVersioned = Boolean(
+      rawUpdatedSite.cmsState &&
+        baseSite &&
+        (rawUpdatedSite.currentVersion || 1) > (baseSite.currentVersion || 1)
+    );
+    const versionedSite =
+      baseSite && !isCmsAlreadyVersioned
+        ? applyWebsiteUpdate(baseSite, rawUpdatedSite, session?.email || "USER")
+        : rawUpdatedSite;
 
     const previewToken = versionedSite.previewToken || generateSecurePreviewToken();
     const siteWithMeta: GeneratedSite = {
@@ -2418,6 +2463,18 @@ export default function App() {
                       </div>
                       <ArrowRight className="h-4 w-4 text-slate-400 group-hover:text-purple-500" />
                     </button>
+                    <button onClick={() => setActiveTab('packages')} className="w-full text-left px-4 py-3 rounded-xl border border-slate-100 hover:border-blue-200 hover:bg-blue-50 dark:border-slate-800 dark:hover:border-blue-900/50 dark:hover:bg-slate-800 transition-colors flex items-center justify-between group cursor-pointer">
+                      <div className="flex items-center gap-3">
+                        <div className="p-2 bg-slate-100 text-slate-700 rounded-lg dark:bg-slate-800 dark:text-slate-300">
+                          <ShieldCheck className="h-4 w-4" />
+                        </div>
+                        <div>
+                          <p className="text-sm font-bold text-slate-900 dark:text-white">Packages &amp; Hosting</p>
+                          <p className="text-xs text-slate-500">E2,700 setup, E300/mo &amp; Client Admin</p>
+                        </div>
+                      </div>
+                      <ArrowRight className="h-4 w-4 text-slate-400 group-hover:text-blue-500" />
+                    </button>
                   </div>
                 </div>
 
@@ -2571,6 +2628,10 @@ export default function App() {
                 setGeneratedSite(site);
                 setActiveTab("preview");
               }}
+              onOpenClientPortal={(site) => {
+                setGeneratedSite(site);
+                setActiveTab("portal");
+              }}
               onOpenSalesAssistant={(site) => {
                 setGeneratedSite(site);
                 setActiveTab("sales");
@@ -2702,6 +2763,22 @@ export default function App() {
             />
           )}
 
+          {/* View: SiteScout Website Packages, Client Admin Standard & Hosting Economics */}
+          {activeTab === "packages" && (
+            <PackagesAndHostingHub
+              sites={userSites}
+              userId={session.uid}
+              onOpenClientPortal={(site) => {
+                setGeneratedSite(site);
+                setActiveTab("portal");
+              }}
+              onOpenProposal={(site) => {
+                if (site) setGeneratedSite(site);
+                setActiveTab("proposals");
+              }}
+            />
+          )}
+
           {/* View: Collaborative Client portal modes */}
           {activeTab === "portal" && generatedSite && (
             <ClientPortal 
@@ -2737,7 +2814,15 @@ export default function App() {
 
           {/* View: System Administrator configs */}
           {activeTab === "admin" && (
-            <AdminPanel sites={userSites} />
+            <AdminPanel
+              sites={userSites}
+              onUpdateSite={handleSaveDraft}
+              onCreateClientSite={handleSaveDraft}
+              onOpenClientCms={(site) => {
+                setGeneratedSite(site);
+                setActiveTab("portal");
+              }}
+            />
           )}
 
           {/* View: Industry Template Library */}

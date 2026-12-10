@@ -3356,6 +3356,284 @@ export interface GeneratedSite {
   paymentReceivedAt?: string;
   dealClosedAt?: string;
   dealClosedBy?: string;
+  // Formalized Client Admin Panel & Hosting Operations
+  announcement?: SiteAnnouncement;
+  clientPortalConfig?: ClientPortalConfig;
+  hostingOperations?: HostingOperationsRecord;
+  // Micro-Phase 21A: Universal Client Website CMS
+  cmsState?: CmsWebsiteState;
+}
+
+export interface SiteAnnouncement {
+  title: string;
+  message: string;
+  active: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface ClientPortalConfig {
+  ownerEmail?: string;
+  allowedEditorEmails?: string[];
+  assignedClientUids?: string[];
+  controlledEditEnabled?: boolean;
+  ownershipLocked?: boolean;
+  lastClientEditAt?: string;
+  lastClientEditBy?: string;
+}
+
+export type CmsAccessStatus = "ACTIVE" | "SUSPENDED";
+
+export type CmsMediaFolder = "hero" | "gallery" | "services" | "catalog" | "team" | "general";
+
+export interface CmsMediaAsset {
+  id: string;
+  url: string;
+  fileName: string;
+  fileType: string;
+  fileSize: number;
+  hashSha256: string;
+  folder: CmsMediaFolder;
+  alt?: string;
+  caption?: string;
+  uploadedAt: string;
+  uploadedBy?: string;
+}
+
+export interface CmsPageEntry {
+  id: string;
+  slug: string;
+  title: string;
+  headline?: string;
+  summary?: string;
+  visible: boolean;
+  isCore?: boolean;
+  updatedAt?: string;
+}
+
+export interface CmsRestaurantMenuItem {
+  id: string;
+  name: string;
+  category: string;
+  price: string;
+  description: string;
+  imageUrl?: string;
+  dietaryTag?: string;
+  available?: boolean;
+}
+
+export interface CmsHospitalityRoomItem {
+  id: string;
+  name: string;
+  rateNote: string;
+  capacity: string;
+  description: string;
+  amenities: string[];
+  imageUrl?: string;
+}
+
+export interface CmsSchoolProgrammeItem {
+  id: string;
+  name: string;
+  level: string;
+  summary: string;
+  requirements?: string;
+}
+
+export interface CmsSchoolNoticeItem {
+  id: string;
+  title: string;
+  date: string;
+  body: string;
+  urgent?: boolean;
+}
+
+export interface CmsRetailProductItem {
+  id: string;
+  name: string;
+  category: string;
+  price: string;
+  sku?: string;
+  stockStatus?: "in_stock" | "low_stock" | "out_of_stock";
+  description: string;
+  imageUrl?: string;
+}
+
+export interface CmsConstructionProjectItem {
+  id: string;
+  title: string;
+  location: string;
+  clientSector?: string;
+  completionYear?: string;
+  scopeSummary: string;
+  imageUrl?: string;
+}
+
+export interface CmsTeamProfileItem {
+  id: string;
+  name: string;
+  roleTitle: string;
+  qualifications: string;
+  bio: string;
+  imageUrl?: string;
+}
+
+export interface CmsTourismTourItem {
+  id: string;
+  title: string;
+  destination: string;
+  duration: string;
+  priceNote: string;
+  highlights: string;
+  imageUrl?: string;
+}
+
+export interface CmsOperatingHourEntry {
+  day: string;
+  openTime: string;
+  closeTime: string;
+  closed?: boolean;
+}
+
+export interface CmsCustomModuleEntry {
+  id: string;
+  title: string;
+  subtitle?: string;
+  priceOrMeta?: string;
+  description: string;
+  imageUrl?: string;
+}
+
+export interface CmsCategoryModuleData {
+  restaurantMenu?: {
+    categories?: string[];
+    items: CmsRestaurantMenuItem[];
+  };
+  hospitalityRooms?: {
+    facilities: string[];
+    rooms: CmsHospitalityRoomItem[];
+  };
+  schoolAcademics?: {
+    admissionsInfo: string;
+    admissionsOpen?: boolean;
+    applicationDeadline?: string;
+    programmes: CmsSchoolProgrammeItem[];
+    notices: CmsSchoolNoticeItem[];
+  };
+  retailCatalog?: {
+    categories?: string[];
+    products: CmsRetailProductItem[];
+  };
+  constructionPortfolio?: {
+    projects: CmsConstructionProjectItem[];
+  };
+  teamProfiles?: {
+    members: CmsTeamProfileItem[];
+  };
+  tourismTours?: {
+    destinations: string[];
+    tours: CmsTourismTourItem[];
+  };
+  operatingHours?: {
+    timezoneNote?: string;
+    emergencyContactNote?: string;
+    schedule: CmsOperatingHourEntry[];
+  };
+  customModules?: Record<string, {
+    moduleLabel: string;
+    entries: CmsCustomModuleEntry[];
+  }>;
+}
+
+export interface CmsActivityEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  actorRole: "owner" | "client" | "admin";
+  action:
+    | "DRAFT_SAVED"
+    | "AUTOSAVED"
+    | "PUBLISHED"
+    | "PUBLISH_FAILED"
+    | "VERSION_RESTORED"
+    | "MEDIA_UPLOADED"
+    | "MEDIA_DELETED"
+    | "OWNER_CONFIG_UPDATED"
+    | "ACCESS_SUSPENDED"
+    | "ACCESS_RESTORED"
+    | "GUARDRAIL_STRIPPED";
+  summary: string;
+  section?: string;
+  version?: number;
+}
+
+export interface CmsContentSnapshot {
+  businessName: string;
+  phone: string;
+  address: string;
+  whatsappMessage: string;
+  hero: HeroSection;
+  about: AboutSection;
+  services: ServiceItem[];
+  gallery: GalleryImage[];
+  contactPage: {
+    title: string;
+    description: string;
+    email: string;
+  };
+  seo: SeoMetadata;
+  announcement?: SiteAnnouncement;
+  pages: CmsPageEntry[];
+  categoryData: CmsCategoryModuleData;
+  updatedAt: string;
+  updatedBy?: string;
+}
+
+export interface CmsPublishedSnapshot extends CmsContentSnapshot {
+  publishedAt: string;
+  publishedBy?: string;
+  publishedVersion: number;
+}
+
+export interface CmsWebsiteState {
+  assignedCategory: string;
+  enabledModules: string[];
+  disabledModules?: string[];
+  restrictedSections: string[];
+  accessStatus: CmsAccessStatus;
+  suspendedReason?: string;
+  suspendedAt?: string;
+  suspendedBy?: string;
+  pages: CmsPageEntry[];
+  categoryData: CmsCategoryModuleData;
+  mediaLibrary: CmsMediaAsset[];
+  activityLog: CmsActivityEntry[];
+  draftSnapshot?: CmsContentSnapshot;
+  publishedSnapshot?: CmsPublishedSnapshot;
+  publishedVersion?: number;
+  publishedAt?: string;
+  publishedBy?: string;
+  lastDraftSavedAt?: string;
+  lastDraftSavedBy?: string;
+  hasUnpublishedChanges?: boolean;
+}
+
+export interface HostingOperationsRecord {
+  domainName?: string;
+  domainRegisteredDate?: string;
+  domainRenewalDate?: string;
+  domainAnnualCost?: number;
+  billingCycle?: "monthly" | "annual";
+  hostingMonthlyFee?: number;
+  hostingAnnualFee?: number;
+  hostingInfrastructureCost?: number;
+  supportMinutesThisMonth?: number;
+  backupStatus?: "VERIFIED" | "PENDING" | "OVERDUE";
+  lastBackupAt?: string;
+  sslActive?: boolean;
+  uptimePercent?: number;
+  collectionStatus?: "PAID" | "DUE" | "OVERDUE";
+  notes?: string;
 }
 
 export interface SalesOutreach {
@@ -3372,6 +3650,10 @@ export interface PricingCalculator {
   packageName: string;
   packagePrice: number;
   hostingPrice: number;
+  hostingBillingCycle?: "monthly" | "annual";
+  annualHostingPrice?: number;
+  domainRenewalPrice?: number;
+  domainFirstYearIncluded?: boolean;
   maintenancePrice: number;
   domainPrice: number;
   emailPrice: number;

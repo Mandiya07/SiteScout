@@ -17,6 +17,7 @@ interface MyWebsitesProps {
   businesses?: Business[];
   onEditSite: (site: GeneratedSite) => void;
   onOpenPreview: (site: GeneratedSite) => void;
+  onOpenClientPortal?: (site: GeneratedSite) => void;
   onOpenSalesAssistant: (site: GeneratedSite) => void;
   onOpenProposal: (site: GeneratedSite) => void;
   onDeleteSite: (siteId: string) => void;
@@ -163,6 +164,7 @@ export default function MyWebsites({
   businesses = [],
   onEditSite,
   onOpenPreview,
+  onOpenClientPortal,
   onOpenSalesAssistant,
   onOpenProposal,
   onDeleteSite,
@@ -854,6 +856,16 @@ export default function MyWebsites({
                       <span>Quick Edit</span>
                     </button>
                   </div>
+
+                  {onOpenClientPortal && (
+                    <button
+                      onClick={() => onOpenClientPortal(site)}
+                      className="w-full flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white shadow-xs transition-colors cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>Client Admin Panel (Included)</span>
+                    </button>
+                  )}
 
                   <button
                     onClick={() => openSendDemoModal(site)}

@@ -33,6 +33,32 @@ service cloud.firestore {
       return !newData.diff(oldData).affectedKeys().hasAny(['userId', 'ownerId', 'createdBy']);
     }
 
+    // Active assigned client check for Universal Client CMS multi-tenant access
+    function isAssignedCmsClient(data) {
+      return isSignedIn() &&
+        'clientPortalConfig' in data &&
+        data.clientPortalConfig is map &&
+        'assignedClientUids' in data.clientPortalConfig &&
+        data.clientPortalConfig.assignedClientUids is list &&
+        request.auth.uid in data.clientPortalConfig.assignedClientUids &&
+        (!('cmsState' in data) || !(data.cmsState is map) || data.cmsState.get('accessStatus', 'ACTIVE') != 'SUSPENDED');
+    }
+
+    // Prevents assigned clients from modifying owner-locked theme/layout, billing/hosting, or CMS access controls
+    function maintainsLockedCmsFields(newData, oldData) {
+      return !newData.diff(oldData).affectedKeys().hasAny([
+        'clientPortalConfig', 'hostingOperations', 'paymentStatus', 'proposal',
+        'sectionsOrder', 'primaryColor', 'secondaryColor', 'accentColor',
+        'backgroundColor', 'textColor', 'fontStyle', 'logoType', 'logoIcon'
+      ]) &&
+      (!('cmsState' in newData) || !(newData.cmsState is map) || (
+        newData.cmsState.get('accessStatus', 'ACTIVE') == oldData.get('cmsState', {}).get('accessStatus', 'ACTIVE') &&
+        newData.cmsState.get('restrictedSections', []) == oldData.get('cmsState', {}).get('restrictedSections', []) &&
+        newData.cmsState.get('disabledModules', []) == oldData.get('cmsState', {}).get('disabledModules', []) &&
+        newData.cmsState.get('enabledModules', []) == oldData.get('cmsState', {}).get('enabledModules', [])
+      ));
+    }
+
     // User profiles & user-scoped subcollections
     // PREVENTS PRIVILEGE ESCALATION: Ordinary users cannot grant themselves 'admin' role
     match /users/{userId} {
@@ -60,12 +86,13 @@ service cloud.firestore {
     }
     
     // PRIVATE Sites collection: Strictly private! NO public get access.
-    // Restricted strictly to document owner or admin, with ownership immutability.
+    // Restricted strictly to document owner, active assigned CMS client, or admin, with ownership & layout immutability.
     match /sites/{siteId} {
-      allow get: if isSignedIn() && (isOwner(resource.data) || isAdmin());
+      allow get: if isSignedIn() && (isOwner(resource.data) || isAssignedCmsClient(resource.data) || isAdmin());
       allow list: if isSignedIn() && (
         ( 'userId' in resource.data && resource.data.userId == request.auth.uid ) ||
         ( 'ownerId' in resource.data && resource.data.ownerId == request.auth.uid ) ||
+        isAssignedCmsClient(resource.data) ||
         isAdmin()
       );
       allow create: if isSignedIn() && (
@@ -75,13 +102,19 @@ service cloud.firestore {
       );
       allow update: if isSignedIn() && (
         isAdmin() || 
-        (isOwner(resource.data) && maintainsOwnership(request.resource.data, resource.data))
+        (isOwner(resource.data) && maintainsOwnership(request.resource.data, resource.data)) ||
+        (
+          request.auth.token.email_verified == true &&
+          isAssignedCmsClient(resource.data) &&
+          maintainsOwnership(request.resource.data, resource.data) &&
+          maintainsLockedCmsFields(request.resource.data, resource.data)
+        )
       );
       allow delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());
     }
 
     // PUBLIC Previews collection: Public single-doc read access ONLY for clients viewing website presentation prototypes.
-    // Creating/modifying previews strictly requires authenticated ownership or admin privilege.
+    // Creating/modifying previews strictly requires authenticated ownership, active assigned CMS client publish, or admin privilege.
     match /publicPreviews/{previewToken} {
       allow get: if true;
       allow list: if isSignedIn() && (
@@ -92,11 +125,27 @@ service cloud.firestore {
       allow create: if isSignedIn() && (
         ( 'userId' in request.resource.data && request.resource.data.userId == request.auth.uid ) ||
         ( 'ownerId' in request.resource.data && request.resource.data.ownerId == request.auth.uid ) ||
+        (
+          request.auth.token.email_verified == true &&
+          'id' in request.resource.data &&
+          request.resource.data.id is string &&
+          exists(/databases/$(database)/documents/sites/$(request.resource.data.id)) &&
+          isAssignedCmsClient(get(/databases/$(database)/documents/sites/$(request.resource.data.id)).data) &&
+          request.resource.data.get('ownerId', '') == get(/databases/$(database)/documents/sites/$(request.resource.data.id)).data.get('ownerId', '')
+        ) ||
         isAdmin()
       );
       allow update: if isSignedIn() && (
         isAdmin() || 
-        (isOwner(resource.data) && maintainsOwnership(request.resource.data, resource.data))
+        (isOwner(resource.data) && maintainsOwnership(request.resource.data, resource.data)) ||
+        (
+          request.auth.token.email_verified == true &&
+          'id' in resource.data &&
+          resource.data.id is string &&
+          exists(/databases/$(database)/documents/sites/$(resource.data.id)) &&
+          isAssignedCmsClient(get(/databases/$(database)/documents/sites/$(resource.data.id)).data) &&
+          maintainsOwnership(request.resource.data, resource.data)
+        )
       );
       allow delete: if isSignedIn() && (isOwner(resource.data) || isAdmin());
 
